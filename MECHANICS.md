@@ -12,14 +12,22 @@ automatically when files land, or on demand with **Run now**.
 
 ## Store
 
-One JSON file: `~/Library/Application Support/Riverrun/store.json`, written by a throttled
-autosave (500 ms) whenever the in-memory store differs from disk, plus on Quit.
+One JSON file: `~/Library/Application Support/Riverrun/store.json`, written when the
+in-memory store differs from disk (after an edit, after rules ran, on Quit). Every write goes
+to a temporary file that is renamed into place, so a crash never leaves half a store.
 
-- Sections: `folders`, `rules`, `history`, `undo`, `settings`.
+- Sections: `folders`, `rules`, `history`, `custom_tags`, `settings`.
 - Every struct field is `#[serde(default)]`, so a store written by an older build still
   loads instead of silently resetting to an empty config.
-- A file that cannot be parsed is copied to `store.unreadable.json` and the reason is shown
-  in the header. Never overwrite a store you failed to read.
+- `store.bak.json` is the store as of the last launch that could read it. A store that cannot
+  be parsed is copied to `store.unreadable.json`, the backup is loaded instead, and the
+  reason is shown. A store that cannot be *opened* is never overwritten.
+- `state.json` belongs to the watcher: when each folder was last accounted for, files still
+  waiting, and what "older than" rules already handled. Deleting it is safe; files that
+  arrived while Riverrun wasn't running are then treated as already known.
+- `lock` and `show.sock` keep Riverrun to one running copy. A second launch shows the first
+  one's window and exits.
+- `RIVERRUN_STORE_DIR` moves all of this elsewhere, for tests and trial runs.
 - `--screenshot` and `--check` open the store read-only; neither writes it.
 
 ## Rule model
@@ -27,7 +35,8 @@ autosave (500 ms) whenever the in-memory store differs from disk, plus on Quit.
 - `mandatory` conditions must all hold; `optional` conditions need any one to hold.
 - Rows sharing the same **field and operator** inside `mandatory` are alternatives:
   `extension is .stl`, `.3mf`, `.step` means any of the three, not all three at once.
-  Different fields are still ANDed.
+  Different fields are still ANDed. Negative operators are the exception: `extension is not
+  pdf` plus `extension is not docx` excludes both.
 - `recursion_depth`: `0` = source folder only, `N` = N levels down, `u32::MAX` = all levels.
   New rules default to all levels; a top-level-only rule silently misses anything inside a
   downloaded folder.
@@ -47,19 +56,23 @@ String operators: `is`, `is_not`, `contains`, `does_not_contain`, `starts_with`,
 `not_starts_with`, `ends_with`, `not_ends_with`, `matches_regex`.
 Numeric: `greater_than`, `less_than`. Date: `before`, `after`, `older_than`, `within_last`.
 
-- One condition value may list several alternatives separated by `,` or `;`.
+- One condition value may list several alternatives separated by `,` or `;`. Negative
+  operators exclude every listed value. A regex is never split.
 - Name matching is case-sensitive. Extensions are compared lowercase with any leading dot
   stripped, so `.STL` and `stl` are the same condition.
 - `kind` compares the detected file kind (image, video, audio, document, archive, code,
   other) and only takes `is` / `is_not`.
 - `color_label` takes the Finder colour names, with `gray`/`grey` accepted as aliases for
   `graphite`; `is` / `is_not` only.
-- `tags` matches when any tag on the file matches.
-- `contents` reads plain text directly and falls back to Spotlight (`kMDItemTextContent`)
-  for PDF/Office/iWork. Image OCR is not implemented and the editor does not claim it is.
+- `tags` matches when any tag on the file matches; Finder's hidden colour suffix is ignored.
+- `date_added` is when the file landed in its current folder, as Finder shows it.
+- `contents` reads plain text directly, PDF through PDFKit, doc/docx/rtf/odt through
+  `textutil`, and xlsx/pptx from their XML, up to 100 MB. iWork files and image OCR are not
+  supported. A file without readable text matches no `contents` condition, not even a
+  negative one.
 - Sizes accept `kb`/`mb`/`gb` (×1024); no unit means bytes; negatives clamp to zero.
-- Dates accept `yyyy-MM-dd`; relative operators take `<N> <unit>`, e.g. `30 days`.
-- An invalid regex is reported by the validator and matches nothing.
+- Dates are local. They accept `yyyy-MM-dd`; relative operators take `<N> <unit>`, e.g. `30 days`.
+- An invalid regex, size or date is reported by the validator and matches nothing.
 
 ## Actions
 
@@ -69,7 +82,8 @@ Numeric: `greater_than`, `less_than`. Date: `before`, `after`, `older_than`, `wi
 
 - **move/copy**: `destination` must be an absolute path; existing files are handled by the
   conflict mode (`skip`, `replace`, `rename`). Destinations also expand `{year}`, `{month}`,
-  `{day}`.
+  `{day}`. Between volumes the file is copied to a hidden name, checked, renamed into place,
+  and only then removed from the source. A file already in the destination is left alone.
 - **trash** goes to `$HOME/.Trash`, so a test HOME never touches the real trash.
 - **delete** is permanent: the one action with no undo.
 - **rename**: `pattern` supports `{name}`, `{extension}`, `{ext}`, `{size}`, `{year}`,
@@ -82,12 +96,12 @@ Numeric: `greater_than`, `less_than`. Date: `before`, `after`, `older_than`, `wi
   is invisible to Finder). Removing a tag is case-insensitive.
 - **set_color_label**: `clear` removes the label.
 - **run_script**: bash body, matched file's path in `$RIVERRUN_FILE`, 60 s timeout, one run
-  per matching file. Dry run never executes it and script side effects are not undoable.
+  per matching file. Homebrew's folders are on `PATH`; the last line of stderr is the error. Dry run never executes it and script side effects are not undoable.
 - **run_shortcut**: `/usr/bin/shortcuts`, needs a shortcut name, 60 s timeout, input mode
   `matched_file`.
 - **compress**: ZIP next to the source by default; `{name}-{timestamp}.zip` when numbering,
-  `{timestamp}` = `yyyy-MM-dd_HH-mm-ss`. Optional "delete source after" asks for
-  confirmation first, and a ZIP is never written inside its own source.
+  `{timestamp}` = `yyyy-MM-dd_HH-mm-ss`. Optional "delete source after" is
+  permanent, and such a run can't be undone.
 - **uncompress**: ZIP only, extracted into a `.riverrun-uncompress-*` folder; the
   `--keepParent` wrapper is flattened so a single-file ZIP lands its file directly.
 - **import_to_library**: Photos/Music/TV via AppleScript, default library `music`. The first
@@ -97,13 +111,24 @@ Numeric: `greater_than`, `less_than`. Date: `before`, `after`, `older_than`, `wi
 
 ## Run lifecycle
 
-- A run resolves every file in scope, evaluates rules in order, and stops at the first rule
-  whose actions all apply.
-- The watcher settles for 1 s (max stall 60 s) before touching a file, skips dotfiles,
-  `.part` files and files with no data blocks plus a sibling `.part`, and never follows
-  symlinked folders. Disconnected volumes are retried until they are ready.
-- A rule's own output path is marked seen, so a rename cannot re-fire on its result (that
-  loop produced `log-2026-11-20 (1).log` files forever).
+- Rules run in order on each matching file. Once a rule moves, renames or deletes the file,
+  later rules are done with it; after a tag, copy or script they still get their turn.
+- Files a rule creates inside the folder (copies, archives, extracted files) go through the
+  other rules, never through a rule that already handled the file they came from.
+- The watcher sleeps until FSEvents reports a change. It hands a file to the rules once the
+  file has been unchanged for the settle time and no process has it open for writing.
+- Skipped: dotfiles, unfinished downloads (`.part`, `.crdownload`, ...), symlinked folders, and
+  everything inside packages such as `.app`, `.photoslibrary` or `.xcodeproj`.
+- Files already in a folder when it is added are never touched automatically. Files that
+  arrive while Riverrun is closed, or while the folder's drive is away, are handled later.
+- When an action can't start for a reason that may pass (drive not connected, disk full), the
+  file stays queued. It is retried after 15 s, backing off to every 5 minutes, and whenever a
+  drive is mounted. History shows the failure once. Lower-priority rules don't get the file
+  meanwhile. Scripts, shortcuts, imports and half-finished rules are never retried.
+- Rules with an `older than` condition are checked hourly against files already in the
+  folder, once per rule and file.
+- Every minute the watcher checks that folders and drives are still there. Folders on network
+  shares, which send no events, are scanned then too.
 - History entry statuses: `applied`, `undone`, `failed`, `skipped`. Preview statuses:
   `would_run`, `would_skip`, `needs_confirmation`.
 - History rows carry the real `rule_id` (never a name lookup, which misfiled duplicates),
@@ -114,13 +139,14 @@ Numeric: `greater_than`, `less_than`. Date: `before`, `after`, `older_than`, `wi
 
 ## Undo
 
-- Every applied action records an undo entry; **Undo** pops the newest one.
+- Every applied rule records an undo entry, also when a later action of that rule failed.
 - Move/copy/rename/trash/tag/colour-label/compress/uncompress restore the file to its
   pre-rule path, so a move → rename → tag pipeline undoes back to the original name and
-  folder.
+  folder, also from another drive. Copies, archives and extracted folders go to the Trash.
 - `delete` and `run_script` are not reversible, and history says so.
-- Undo refuses when the file is gone, when the entry is already undone, or when restoring
-  would immediately be reprocessed by the same rule.
+- Undo refuses when the file is gone, when another file took its old place, when a drive is
+  missing, or when the entry is already undone. A restored file is not processed again until
+  it changes.
 
 ## Settings
 
@@ -129,21 +155,31 @@ visible in the Dock while it runs" (LSUIElement flipped at runtime), watcher not
 (`osascript display notification`), history retention in days, and the settle interval.
 Pausing shows "Rules only run when you choose Run now".
 
+The login item always starts the installed app, restarts it after a crash (not after Quit),
+and is corrected by the installed app if it points at another binary.
+
 ## Diagnostics
 
 - `riverrun --check` loads the store, validates folders and rules, dry-runs every rule and
   prints the match count plus folder scope. Exit code 1 when something is wrong. This is the
-  fastest answer to "why did nothing happen": missing folder, zero matches, or a rule that
-  cannot match.
+  fastest answer to "why did nothing happen": missing folder or drive, zero matches, a rule
+  that cannot match, or a login item that starts the wrong binary.
 - `riverrun --screenshot <path>` renders one frame to PNG;
   `RIVERRUN_SHOT_VIEW=editor|settings|preview` picks the view. Screenshot runs never write
   the store.
-- A watched folder that no longer exists gets a red dot in the sidebar.
+- A watched folder that can't be read gets a red dot and the reason in the sidebar.
 
 ## Art and packaging
 
 - Icon art is rendered by `tools/make_icon.py` (pure Python, 3× supersampled superellipse +
   page + wave, no image library). It writes `assets/icon-1024.png`, the iconset behind
   `assets/Riverrun.icns`, and the raw RGBA the binary embeds for the in-app mark.
-- `tools/install.sh` copies the build and the icon into `/Applications/Riverrun.app`, keeps
-  the previous binary as `Riverrun.bak`, and re-registers the bundle with Launch Services.
+- `tools/install.sh` puts the build and the icon into `/Applications/Riverrun.app`, keeps the
+  previous binary as `Riverrun.bak`, signs the bundle (`RIVERRUN_SIGN_ID`, ad hoc by default)
+  and re-registers it with Launch Services.
+
+## Tests
+
+`cargo test` covers every condition and action on real files and runs the real watcher,
+including restarts. Two tests are ignored by default: one drives the Music app, the other
+needs `RIVERRUN_OTHER_VOLUME` set to a folder on a second volume.

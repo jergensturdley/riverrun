@@ -225,7 +225,8 @@ pub fn action_params(kind: &str) -> &'static [Param] {
 
 // ---------- structs ----------
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct Condition {
     pub id: String,
     pub kind: String,
@@ -233,7 +234,8 @@ pub struct Condition {
     pub value: String,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct Action {
     pub id: String,
     pub kind: String,
@@ -242,6 +244,7 @@ pub struct Action {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct Rule {
     pub id: String,
     pub folder_id: String,
@@ -256,6 +259,12 @@ pub struct Rule {
     pub priority: u64,
     pub created_at: u64,
     pub actions: Vec<Action>,
+}
+
+impl Default for Rule {
+    fn default() -> Self {
+        Rule::new("", 0)
+    }
 }
 
 impl Rule {
@@ -279,6 +288,11 @@ impl Rule {
         self.mandatory.iter().chain(self.optional.iter())
     }
 
+    /// Files can start matching just because time passed, with no file event to notice it.
+    pub fn matches_by_age(&self) -> bool {
+        self.all_conditions().any(|c| c.operator == "older_than")
+    }
+
     pub fn scope_label(&self) -> String {
         if self.recursion_depth == u32::MAX {
             "All subfolder levels".into()
@@ -298,7 +312,8 @@ impl Rule {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
 pub struct Folder {
     pub id: String,
     pub path: String,
@@ -329,7 +344,8 @@ pub struct HistoryEntry {
 pub struct UndoInfo {
     pub move_from: Option<String>, // move result back here
     pub move_to: Option<String>,   // …from here
-    pub copy_created: Option<String>, // delete this copy
+    pub copy_created: Option<String>, // written by builds before `created`
+    pub created: Vec<String>,         // every copy, archive or extracted folder
     pub renamed_from: Option<String>,
     pub tags_before: Option<String>, // comma separated
     pub restored_path: Option<String>,
@@ -367,6 +383,7 @@ impl Default for Settings {
 }
 
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
+#[serde(default)]
 pub struct Store {
     pub folders: Vec<Folder>,
     pub rules: Vec<Rule>,
@@ -374,6 +391,8 @@ pub struct Store {
     pub custom_tags: Vec<CustomTag>,
     pub settings: Settings,
 }
+
+const HISTORY_MAX: usize = 5000;
 
 impl Store {
     pub fn rules_for(&self, folder_id: &str) -> Vec<&Rule> {
@@ -403,8 +422,11 @@ impl Store {
     }
 
     pub fn prune_history(&mut self, now: u64) {
-        let cutoff = now.saturating_sub(self.settings.history_max_days * 86400);
+        let cutoff = now.saturating_sub(self.settings.history_max_days.saturating_mul(86400));
         self.history.retain(|h| h.created_at >= cutoff);
+        // the whole store is rewritten on every save: keep a runaway rule from bloating it
+        let excess = self.history.len().saturating_sub(HISTORY_MAX);
+        self.history.drain(..excess);
     }
 }
 

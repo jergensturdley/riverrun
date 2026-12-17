@@ -6,9 +6,11 @@ use crate::model::*;
 use eframe::egui;
 use egui::{Align2, Color32, FontId, RichText, Stroke, StrokeKind};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use crate::watcher::{Core, LockExt, UiMsg};
 
 // ---------- palette ----------
 
@@ -228,14 +230,7 @@ fn status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
     ui.painter().circle_filled(rect.center(), radius, color);
 }
 
-// ---------- core state ----------
-
-pub struct Core {
-    pub store: Mutex<Store>,
-    pub status: Mutex<String>,
-    pub seen: Mutex<HashSet<String>>,
-    pub watcher_running: Mutex<bool>,
-}
+// ---------- app state ----------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -294,9 +289,11 @@ pub struct App {
     pub frame_no: u32,
     pub menu_ids: Option<MenuIds>,
     pub collapsed_rules: HashSet<String>,
-    pub start_hidden: bool,
+    /// frames left to keep the window hidden (eframe shows it after the first paint)
+    hide_frames: u8,
+    dock_applied: bool,
+    menu_events: Arc<Mutex<Vec<tray_icon::menu::MenuEvent>>>,
     icon: Option<egui::TextureHandle>,
-    last_saved: String,
     last_save_check: Instant,
     saved_at: Option<Instant>,
 }
@@ -310,12 +307,19 @@ impl App {
     ) -> Self {
         let selected = core
             .store
-            .lock()
-            .unwrap()
+            .lk()
             .folders_sorted()
             .first()
             .map(|f| f.id.clone());
-        let last_saved = std::fs::read_to_string(crate::store_path()).unwrap_or_default();
+        // macOS pushes menu clicks to us, so nothing has to poll for them
+        let menu_events: Arc<Mutex<Vec<_>>> = Default::default();
+        {
+            let (queue, core) = (menu_events.clone(), core.clone());
+            tray_icon::menu::MenuEvent::set_event_handler(Some(move |ev| {
+                queue.lk().push(ev);
+                core.repaint();
+            }));
+        }
         let is_shot = capture.is_some();
         let mut app = App {
             core,
@@ -333,9 +337,10 @@ impl App {
             frame_no: 0,
             menu_ids,
             collapsed_rules: Default::default(),
-            start_hidden,
+            hide_frames: if start_hidden { 2 } else { 0 },
+            dock_applied: false,
+            menu_events,
             icon: None,
-            last_saved,
             last_save_check: Instant::now(),
             saved_at: None,
         };
@@ -345,8 +350,7 @@ impl App {
                 let folder_id = app
                     .core
                     .store
-                    .lock()
-                    .unwrap()
+                    .lk()
                     .folders_sorted()
                     .first()
                     .map(|f| f.id.clone());
@@ -400,6 +404,8 @@ impl App {
                                 undo: None,
                                 final_path: None,
                                 copies: vec![],
+                                retry: false,
+                                done: vec![],
                             }
                         };
                         app.preview = vec![
@@ -443,72 +449,89 @@ impl App {
         }
     }
 
-    /// Write the store when it differs from what is on disk (throttled).
+    /// Save when the store changed (throttled), and tell the watcher about it.
     fn autosave(&mut self, force: bool) {
         // screenshot runs use a throw-away demo store: never write it to disk
         if self.capture.is_some() {
             return;
         }
-        let now = Instant::now();
-        if !force && now.duration_since(self.last_save_check) < Duration::from_millis(500) {
+        const EVERY: Duration = Duration::from_millis(500);
+        let since = self.last_save_check.elapsed();
+        if !force && since < EVERY {
+            // come back once, or the last change before the app goes idle is never saved
+            self.core.ctx.get().inspect(|c| c.request_repaint_after(EVERY - since));
             return;
         }
-        self.last_save_check = now;
-        let json = {
-            let store = self.core.store.lock().unwrap();
-            serde_json::to_string_pretty(&*store).ok()
-        };
-        let Some(json) = json else { return };
-        if json == self.last_saved {
-            return;
-        }
-        match std::fs::write(crate::store_path(), &json) {
-            Ok(_) => {
-                self.last_saved = json;
-                self.saved_at = Some(now);
+        self.last_save_check = Instant::now();
+        match self.core.save() {
+            Ok(true) => {
+                self.core.ctx.get().inspect(|c| c.request_repaint_after(Duration::from_secs(3)));
+                self.saved_at = Some(Instant::now());
+                self.core.send(crate::watcher::Msg::Reconcile);
             }
+            Ok(false) => {}
             Err(e) => self.toast_err(format!("Could not save: {}", e)),
         }
     }
 
-    fn poll_menu(&mut self, ctx: &egui::Context) {
+    /// Runs on every wake-up, window or not.
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        use egui::ViewportCommand;
+        let mut show = self.core.show_window.swap(false, Ordering::SeqCst);
+        // taken out first: a guard in the loop header would stay locked for the whole loop
+        let inbox = std::mem::take(&mut *self.core.inbox.lk());
+        for msg in inbox {
+            match msg {
+                UiMsg::Toast { text, bad } => self.push_toast(text, bad),
+                UiMsg::Preview { mut results, scanned } => {
+                    let limit = self.core.store.lk().settings.preview_limit.max(1);
+                    self.preview_truncated = results.len() > limit;
+                    results.truncate(limit);
+                    self.preview = results;
+                    self.preview_scanned = scanned;
+                }
+            }
+        }
         let Some(ids) = self.menu_ids.clone() else {
             return;
         };
-        let paused = self.core.store.lock().unwrap().settings.watching_paused;
-        ids.pause_item.set_checked(paused);
-        use egui::ViewportCommand;
-        while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+        let clicks = std::mem::take(&mut *self.menu_events.lk());
+        for ev in clicks {
             if ev.id == ids.pause {
-                let mut store = self.core.store.lock().unwrap();
-                store.settings.watching_paused = !store.settings.watching_paused;
-                let now_paused = store.settings.watching_paused;
-                drop(store);
+                let now_paused = {
+                    let s = &mut self.core.store.lk().settings;
+                    s.watching_paused = !s.watching_paused;
+                    s.watching_paused
+                };
+                self.autosave(true);
                 self.toast(if now_paused {
                     "Paused — rules only run with Run Now"
                 } else {
                     "Watching folders again"
                 });
             } else if ev.id == ids.run {
-                let core = self.core.clone();
-                std::thread::spawn(move || crate::run_now_all(&core));
-                self.toast("Run Now started from the menu bar");
+                crate::watcher::run_now(&self.core, None, false);
             } else if ev.id == ids.show {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                show = true;
             } else if ev.id == ids.settings {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                show = true;
                 self.settings_open = true;
             } else if ev.id == ids.quit {
-                self.autosave(true);
+                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                self.core.shutdown();
                 std::process::exit(0);
             }
+        }
+        ids.pause_item.set_checked(self.core.store.lk().settings.watching_paused);
+        if show {
+            self.hide_frames = 0;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
     }
 
     fn runs_for(&self, rule_id: &str, days: u64) -> usize {
-        let store = self.core.store.lock().unwrap();
+        let store = self.core.store.lk();
         let cutoff = now_secs().saturating_sub(days * 86400);
         store
             .history
@@ -520,13 +543,24 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // runs even when the window is hidden: status-bar menu + watcher stay live
-        if self.start_hidden {
-            self.start_hidden = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        // runs even when the window is hidden, but only when something asks for it:
+        // a menu click, a finished run, a second launch
+        if !self.dock_applied && self.capture.is_none() {
+            self.dock_applied = true;
+            crate::set_dock_icon_visible(self.core.store.lk().settings.show_dock_icon);
         }
-        self.poll_menu(ctx);
-        ctx.request_repaint_after(Duration::from_millis(400));
+        self.poll_background(ctx);
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        if self.capture.is_none() {
+            self.core.shutdown();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -559,10 +593,6 @@ impl eframe::App for App {
         }
         if self.frame_no == 1 {
             self.icon = Some(icon_texture(&ctx));
-        }
-        if self.frame_no == 2 {
-            let dock = self.core.store.lock().unwrap().settings.show_dock_icon;
-            crate::set_dock_icon_visible(dock);
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.editing.is_some() {
@@ -679,7 +709,7 @@ impl App {
                 ui.add_space(14.0);
 
                 // watching card
-                let paused = self.core.store.lock().unwrap().settings.watching_paused;
+                let paused = self.core.store.lk().settings.watching_paused;
                 egui::Frame::NONE
                     .fill(BG_CARD)
                     .corner_radius(10.0)
@@ -713,7 +743,7 @@ impl App {
                                 |ui| {
                                     let mut on = !paused;
                                     if switch_ui(ui, &mut on) {
-                                        let mut s = self.core.store.lock().unwrap();
+                                        let mut s = self.core.store.lk();
                                         s.settings.watching_paused = !on;
                                         drop(s);
                                         self.toast(if on {
@@ -746,7 +776,7 @@ impl App {
                 ui.add_space(6.0);
 
                 let folders: Vec<Folder> = {
-                    let store = self.core.store.lock().unwrap();
+                    let store = self.core.store.lk();
                     store.folders_sorted().into_iter().cloned().collect()
                 };
                 if folders.is_empty() {
@@ -760,6 +790,7 @@ impl App {
                 let mut toggles: Vec<(String, bool)> = vec![];
                 let mut remove: Option<String> = None;
                 let mut reveal: Option<String> = None;
+                let problems = self.core.problems.lk().clone();
                 egui::ScrollArea::vertical()
                     .id_salt("folder_scroll")
                     .auto_shrink([false, false])
@@ -790,9 +821,9 @@ impl App {
                                             (ui.available_width() - controls).max(60.0);
                                         ui.vertical(|ui| {
                                             ui.set_width(text_w);
-                                            let missing = !std::path::Path::new(&full).is_dir();
+                                            let problem = problems.get(&f.id);
                                             ui.horizontal(|ui| {
-                                                if missing {
+                                                if problem.is_some() {
                                                     status_dot(ui, BAD, 3.0);
                                                 }
                                                 let name_resp = ui.add(
@@ -808,18 +839,19 @@ impl App {
                                                     )
                                                     .truncate(),
                                                 );
-                                                if missing {
-                                                    name_resp.on_hover_text(format!(
-                                                        "Folder not found: {}",
-                                                        full
-                                                    ));
+                                                if let Some(why) = problem {
+                                                    name_resp.on_hover_text(why);
                                                 }
                                             });
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&full)
+                                                    RichText::new(problem.unwrap_or(&full))
                                                         .size(9.0)
-                                                        .color(TEXT_FAINT),
+                                                        .color(if problem.is_some() {
+                                                            BAD
+                                                        } else {
+                                                            TEXT_FAINT
+                                                        }),
                                                 )
                                                 .truncate(),
                                             )
@@ -863,7 +895,7 @@ impl App {
                     });
 
                 for (id, on) in toggles {
-                    if let Some(f) = self.core.store.lock().unwrap().folders.iter_mut().find(|f| f.id == id) {
+                    if let Some(f) = self.core.store.lk().folders.iter_mut().find(|f| f.id == id) {
                         f.enabled = on;
                     }
                 }
@@ -879,7 +911,7 @@ impl App {
                 }
                 if let Some(id) = remove {
                     let (name, n_rules) = {
-                        let store = self.core.store.lock().unwrap();
+                        let store = self.core.store.lk();
                         let name = store
                             .folders
                             .iter()
@@ -890,7 +922,7 @@ impl App {
                         (name, n)
                     };
                     {
-                        let mut store = self.core.store.lock().unwrap();
+                        let mut store = self.core.store.lk();
                         store.folders.retain(|f| f.id != id);
                         store.rules.retain(|r| r.folder_id != id);
                     }
@@ -898,8 +930,7 @@ impl App {
                         self.selected_folder = self
                             .core
                             .store
-                            .lock()
-                            .unwrap()
+                            .lk()
                             .folders_sorted()
                             .first()
                             .map(|f| f.id.clone());
@@ -963,6 +994,8 @@ impl App {
                     return;
                 }
                 let Some(folder) = self.current_folder() else {
+                    let st = self.core.status.lk().clone();
+                    ui.label(RichText::new(st).size(11.0).color(WARN));
                     empty_state(
                         ui,
                         "No folder selected",
@@ -984,8 +1017,7 @@ impl App {
         let id = self.selected_folder.clone()?;
         self.core
             .store
-            .lock()
-            .unwrap()
+            .lk()
             .folders
             .iter()
             .find(|f| f.id == id)
@@ -1010,7 +1042,7 @@ impl App {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let st = self.core.status.lock().unwrap().clone();
+                let st = self.core.status.lk().clone();
                 if !st.is_empty() {
                     ui.label(RichText::new(st).size(10.5).color(TEXT_FAINT));
                 }
@@ -1021,8 +1053,7 @@ impl App {
         let rule_count = self
             .core
             .store
-            .lock()
-            .unwrap()
+            .lk()
             .rules
             .iter()
             .filter(|r| r.folder_id == folder.id)
@@ -1073,10 +1104,10 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if secondary(ui, "Dry run", 84.0).clicked() {
                     self.tab = Tab::Preview;
-                    self.run_now(&folder.id, true);
+                    crate::watcher::run_now(&self.core, Some(folder.id.clone()), true);
                 }
                 if secondary(ui, "Run now", 84.0).clicked() {
-                    self.run_now(&folder.id, false);
+                    crate::watcher::run_now(&self.core, Some(folder.id.clone()), false);
                 }
                 if primary(ui, "+  New rule", 104.0).clicked() {
                     self.start_new_rule(&folder.id);
@@ -1108,7 +1139,7 @@ impl App {
         };
         let path = path.trim_end_matches('/').to_string();
         let duplicate = {
-            let store = self.core.store.lock().unwrap();
+            let store = self.core.store.lk();
             store
                 .folders
                 .iter()
@@ -1119,7 +1150,7 @@ impl App {
             return;
         }
         let id = {
-            let mut store = self.core.store.lock().unwrap();
+            let mut store = self.core.store.lk();
             let priority = store.folders.len() as u64;
             let id = new_id();
             store.folders.push(Folder {
@@ -1131,13 +1162,8 @@ impl App {
             });
             id
         };
-        // everything already in the folder counts as seen, so adding a folder
+        // the watcher treats everything already in a new folder as known, so adding one
         // never re-processes the files that were already there
-        if let Ok(mut seen) = self.core.seen.lock() {
-            for p in engine::walk(&PathBuf::from(&path), u32::MAX) {
-                seen.insert(crate::fingerprint(&p));
-            }
-        }
         self.selected_folder = Some(id);
         self.autosave(true);
         self.toast(format!("Watching {}", last_component(&path)));
@@ -1147,7 +1173,7 @@ impl App {
 
     fn show_rules(&mut self, ui: &mut egui::Ui, folder_id: &str) {
         let rules: Vec<Rule> = {
-            let store = self.core.store.lock().unwrap();
+            let store = self.core.store.lk();
             let mut v: Vec<Rule> = store
                 .rules
                 .iter()
@@ -1200,8 +1226,7 @@ impl App {
             if let Some(r) = self
                 .core
                 .store
-                .lock()
-                .unwrap()
+                .lk()
                 .rules
                 .iter_mut()
                 .find(|r| r.id == id)
@@ -1213,8 +1238,7 @@ impl App {
             if let Some(rule) = self
                 .core
                 .store
-                .lock()
-                .unwrap()
+                .lk()
                 .rules
                 .iter()
                 .find(|r| r.id == id)
@@ -1226,7 +1250,7 @@ impl App {
             }
         }
         if let Some(id) = intent.duplicate {
-            let mut store = self.core.store.lock().unwrap();
+            let mut store = self.core.store.lk();
             if let Some(orig) = store.rules.iter().find(|r| r.id == id).cloned() {
                 let mut copy = orig;
                 copy.id = new_id();
@@ -1243,7 +1267,7 @@ impl App {
             }
         }
         if let Some(id) = intent.delete {
-            let mut store = self.core.store.lock().unwrap();
+            let mut store = self.core.store.lk();
             store.rules.retain(|r| r.id != id);
             if self.editing.as_ref().map(|e| e.id == id).unwrap_or(false) {
                 self.editing = None;
@@ -1251,7 +1275,7 @@ impl App {
         }
         if let Some((src, target)) = intent.reorder {
             let mut order: Vec<String> = {
-                let store = self.core.store.lock().unwrap();
+                let store = self.core.store.lk();
                 let mut v: Vec<&Rule> = store
                     .rules
                     .iter()
@@ -1264,7 +1288,7 @@ impl App {
                 let moved = order.remove(from);
                 let to = target.min(order.len());
                 order.insert(to, moved);
-                let mut store = self.core.store.lock().unwrap();
+                let mut store = self.core.store.lk();
                 for (i, id) in order.iter().enumerate() {
                     if let Some(r) = store.rules.iter_mut().find(|r| &r.id == id) {
                         r.priority = i as u64;
@@ -1274,114 +1298,13 @@ impl App {
         }
     }
 
-    /// Run (or dry-run) one folder's rules, then record the outcome.
-    fn run_now(&mut self, folder_id: &str, dry: bool) {
-        let (mut results, scanned) = {
-            let store = self.core.store.lock().unwrap();
-            let Some(folder) = store.folders.iter().find(|f| f.id == folder_id) else {
-                return;
-            };
-            let rules: Vec<Rule> = store.rules_for(folder_id).into_iter().cloned().collect();
-            let root = PathBuf::from(shellexpand(&folder.path));
-            let max_depth = rules
-                .iter()
-                .filter(|r| dry || r.enabled)
-                .map(|r| r.max_depth())
-                .max()
-                .unwrap_or(0);
-            let files = engine::walk(&root, max_depth);
-            let out = engine::run_rules(&rules, &root, &files, &new_id(), dry, true);
-            (out, files.len())
-        };
-        let limit = self
-            .core
-            .store
-            .lock()
-            .unwrap()
-            .settings
-            .preview_limit
-            .max(1);
-
-        if dry {
-            let matched = results.len();
-            self.preview_truncated = matched > limit;
-            results.truncate(limit);
-            self.preview = results;
-            self.preview_scanned = scanned;
-            *self.core.status.lock().unwrap() = format!(
-                "Dry run: {} match{} in {} file{}",
-                matched,
-                if matched == 1 { "" } else { "es" },
-                scanned,
-                if scanned == 1 { "" } else { "s" }
-            );
-            self.toast(format!(
-                "Dry run finished — {} match{} (nothing changed)",
-                matched,
-                if matched == 1 { "" } else { "es" }
-            ));
-            return;
-        }
-
-        let applied = results
-            .iter()
-            .filter(|r| r.outcome == engine::Outcome::Applied)
-            .count();
-        let failed = results
-            .iter()
-            .filter(|r| matches!(r.outcome, engine::Outcome::Failed(_)))
-            .count();
-        let skipped = results
-            .iter()
-            .filter(|r| matches!(r.outcome, engine::Outcome::Skipped(_)))
-            .count();
-        {
-            let mut store = self.core.store.lock().unwrap();
-            let batch = new_id();
-            for r in &results {
-                store.history.push(HistoryEntry {
-                    id: new_id(),
-                    batch_id: batch.clone(),
-                    rule_id: Some(r.rule_id.clone()),
-                    rule_name: r.rule_name.clone(),
-                    action_kind: r.action_summary.first().cloned().unwrap_or_default(),
-                    original_path: r.path.clone(),
-                    result_path: r.final_path.clone().unwrap_or_default(),
-                    undo: r.undo.clone(),
-                    reversible: r.undo.is_some(),
-                    status: r.outcome.status().into(),
-                    message: r.action_summary.first().cloned(),
-                    created_at: now_secs(),
-                });
-            }
-            store.prune_history(now_secs());
-        }
-        *self.core.status.lock().unwrap() = if results.is_empty() {
-            "Run finished: no matching files".to_string()
-        } else {
-            format!(
-                "Run finished: {} applied · {} skipped · {} failed",
-                applied, skipped, failed
-            )
-        };
-        self.autosave(true);
-        self.toast(if results.is_empty() {
-            "No files matched".to_string()
-        } else if failed > 0 {
-            format!("{} applied, {} failed — see History", applied, failed)
-        } else {
-            format!("{} file{} processed", applied, if applied == 1 { "" } else { "s" })
-        });
-    }
-
     // ---------- preview ----------
 
     fn show_preview(&mut self, ui: &mut egui::Ui) {
         let limit = self
             .core
             .store
-            .lock()
-            .unwrap()
+            .lk()
             .settings
             .preview_limit
             .max(1);
@@ -1479,7 +1402,7 @@ impl App {
 
     fn show_history(&mut self, ui: &mut egui::Ui, folder_id: &str) {
         let entries: Vec<HistoryEntry> = {
-            let store = self.core.store.lock().unwrap();
+            let store = self.core.store.lk();
             let rule_ids: HashSet<String> = store
                 .rules
                 .iter()
@@ -1585,32 +1508,13 @@ impl App {
                                         }
                                     });
                                 });
-                                if e.status == "applied" && e.reversible {
+                                // a failed rule can still have moved the file first
+                                if matches!(e.status.as_str(), "applied" | "failed") && e.reversible {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ghost(ui, "Undo").clicked() {
-                                                let mut store =
-                                                    self.core.store.lock().unwrap();
-                                                if let Some(entry) = store
-                                                    .history
-                                                    .iter_mut()
-                                                    .find(|x| x.id == e.id)
-                                                {
-                                                    match engine::undo_entry(entry) {
-                                                        Ok(msg) => {
-                                                            drop(store);
-                                                            self.toast(msg);
-                                                        }
-                                                        Err(err) => {
-                                                            drop(store);
-                                                            self.toast_err(format!(
-                                                                "Can't undo: {}",
-                                                                err
-                                                            ));
-                                                        }
-                                                    }
-                                                }
+                                                crate::watcher::undo(&self.core, e.id.clone());
                                             }
                                         },
                                     );
@@ -1645,7 +1549,7 @@ impl App {
             .id_salt("settings_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let mut store = self.core.store.lock().unwrap();
+                let mut store = self.core.store.lk();
                 let mut launch_change: Option<bool> = None;
                 let mut dock_change: Option<bool> = None;
                 let s = &mut store.settings;
@@ -1778,27 +1682,27 @@ impl App {
                             add_tag = true;
                         }
                     });
-                    if add_tag {
-                        let existing: Vec<String> =
-                            store.custom_tags.iter().map(|t| t.name.clone()).collect();
-                        if let Some(name) = prompt_text("New tag name", &existing) {
-                            store.custom_tags.push(CustomTag { name });
-                        }
-                    }
                 });
                 store.custom_tags = tags.into_iter().map(|name| CustomTag { name }).collect();
                 ui.add_space(16.0);
 
                 drop(store);
 
+                if add_tag {
+                    let existing: Vec<String> =
+                        self.core.store.lk().custom_tags.iter().map(|t| t.name.clone()).collect();
+                    if let Some(name) = prompt_text("New tag name", &existing) {
+                        self.core.store.lk().custom_tags.push(CustomTag { name });
+                    }
+                }
                 if let Some(on) = dock_change {
-                    self.core.store.lock().unwrap().settings.show_dock_icon = on;
+                    self.core.store.lk().settings.show_dock_icon = on;
                     crate::set_dock_icon_visible(on);
                 }
                 if let Some(on) = launch_change {
                     match crate::set_launch_at_login(on) {
                         Ok(()) => {
-                            self.core.store.lock().unwrap().settings.launch_at_login = on;
+                            self.core.store.lk().settings.launch_at_login = on;
                             self.toast(if on {
                                 "Riverrun will start at login"
                             } else {
@@ -1806,7 +1710,7 @@ impl App {
                             });
                         }
                         Err(e) => {
-                            self.core.store.lock().unwrap().settings.launch_at_login = false;
+                            self.core.store.lk().settings.launch_at_login = false;
                             let _ = crate::set_launch_at_login(false);
                             self.toast_err(format!("Launch at login failed: {}", e));
                         }
@@ -1959,8 +1863,7 @@ impl App {
                 let custom_tags: Vec<String> = self
                     .core
                     .store
-                    .lock()
-                    .unwrap()
+                    .lk()
                     .custom_tags
                     .iter()
                     .map(|t| t.name.clone())
@@ -2105,7 +2008,7 @@ impl App {
             self.validation = engine::validate_rule(&rule);
             if self.validation.is_empty() {
                 {
-                    let mut store = self.core.store.lock().unwrap();
+                    let mut store = self.core.store.lk();
                     match store.rules.iter_mut().find(|r| r.id == rule.id) {
                         Some(existing) => *existing = rule.clone(),
                         None => {
@@ -2931,7 +2834,7 @@ fn shorten_middle(s: &str, max: usize) -> String {
 }
 
 fn human_time(epoch: u64) -> String {
-    let ts = engine::format_ts(epoch as i64); // yyyy-MM-dd_HH-mm-ss
+    let ts = engine::format_ts(engine::local(epoch as i64)); // yyyy-MM-dd_HH-mm-ss
     let mut parts = ts.split('_');
     let date = parts.next().unwrap_or("");
     let time = parts.next().unwrap_or("");
@@ -2991,7 +2894,7 @@ impl App {
         if self.toasts.is_empty() {
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(120));
+        ctx.request_repaint_after(Duration::from_millis(500));
         egui::Area::new(egui::Id::unique("toasts"))
             .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -18.0))
             .order(egui::Order::Foreground)

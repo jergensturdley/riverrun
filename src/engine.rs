@@ -2,8 +2,13 @@
 // Semantics are documented in MECHANICS.md.
 
 use crate::model::*;
+use std::collections::{HashSet, VecDeque};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 // ---------- value parsing (parity with parseSize / parseDate / cutoffDate) ----------
 
@@ -35,7 +40,7 @@ pub fn parse_size(s: &str) -> Option<u64> {
 }
 
 fn parse_ymd(s: &str) -> Option<i64> {
-    // yyyy-MM-dd -> epoch days*86400 (UTC-equivalent; local-date parity for comparisons)
+    // yyyy-MM-dd -> epoch of that day's local midnight
     let s = s.trim();
     let parts: Vec<&str> = s.split('-').collect();
     if parts.len() != 3 {
@@ -47,7 +52,24 @@ fn parse_ymd(s: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    Some(days_from_civil(y, m, d) * 86400)
+    let utc = days_from_civil(y, m, d) * 86400;
+    Some(utc - utc_offset(utc))
+}
+
+/// Seconds east of UTC in effect at `epoch`.
+fn utc_offset(epoch: i64) -> i64 {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::localtime_r(&epoch, &mut tm) };
+    if ok.is_null() {
+        0
+    } else {
+        tm.tm_gmtoff
+    }
+}
+
+/// Shift an epoch so the UTC calendar helpers below produce local dates and times.
+pub fn local(epoch: i64) -> i64 {
+    epoch + utc_offset(epoch)
 }
 
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -85,7 +107,7 @@ pub fn cutoff_epoch(value: &str, now: i64) -> Option<i64> {
     // "<N> <unit>" with min|minute(s)|hour(s)|day(s)|week(s)|month(s)|year(s)
     let v = value.trim().to_ascii_lowercase();
     let mut it = v.split_whitespace();
-    let n: i64 = it.next()?.parse().ok()?;
+    let n: i64 = it.next()?.parse().ok().filter(|n| *n >= 0)?;
     let unit = it.next().unwrap_or("").trim_end_matches('s');
     let secs = match unit {
         "min" | "minute" => 60,
@@ -96,7 +118,7 @@ pub fn cutoff_epoch(value: &str, now: i64) -> Option<i64> {
         "year" => 365 * 86400,
         _ => return None,
     };
-    Some(now - n * secs)
+    now.checked_sub(n.checked_mul(secs)?)
 }
 
 pub fn epoch_to_ymd(epoch: i64) -> String {
@@ -105,7 +127,12 @@ pub fn epoch_to_ymd(epoch: i64) -> String {
     format!("{:04}-{:02}-{:02}", y, m, d)
 }
 
-fn file_epoch(m: &std::fs::Metadata, which: &str) -> Option<i64> {
+fn file_epoch(path: &Path, m: &std::fs::Metadata, which: &str) -> Option<i64> {
+    if which == "date_added" {
+        if let Some(ns) = added_ns(path) {
+            return Some(ns / 1_000_000_000);
+        }
+    }
     let t = match which {
         "date_modified" => m.modified().ok(),
         "created_at" | "date_added" => m.created().ok().or_else(|| m.modified().ok()),
@@ -114,9 +141,51 @@ fn file_epoch(m: &std::fs::Metadata, which: &str) -> Option<i64> {
     Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
 }
 
+fn c_path(path: &Path) -> Option<std::ffi::CString> {
+    std::ffi::CString::new(path.as_os_str().as_bytes()).ok()
+}
+
+/// When the file landed in its current folder (Finder's "Date Added"). None where
+/// the filesystem doesn't record it.
+fn added_ns(path: &Path) -> Option<i64> {
+    #[repr(C, packed(4))]
+    struct Reply {
+        len: u32,
+        added: libc::timespec,
+    }
+    let c = c_path(path)?;
+    let mut want: libc::attrlist = unsafe { std::mem::zeroed() };
+    want.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    want.commonattr = libc::ATTR_CMN_ADDEDTIME;
+    let mut reply: Reply = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::getattrlist(
+            c.as_ptr(),
+            (&mut want as *mut libc::attrlist).cast(),
+            (&mut reply as *mut Reply).cast(),
+            std::mem::size_of::<Reply>(),
+            0,
+        )
+    };
+    let (len, t) = (reply.len as usize, reply.added);
+    (rc == 0 && len >= std::mem::size_of::<Reply>() && t.tv_sec > 0)
+        .then(|| t.tv_sec * 1_000_000_000 + t.tv_nsec)
+}
+
+pub fn mtime_ns(m: &std::fs::Metadata) -> i64 {
+    m.mtime() * 1_000_000_000 + m.mtime_nsec()
+}
+
+/// Latest moment this file could have become news for its folder: added to it, or written.
+pub fn arrived_ns(path: &Path, m: &std::fs::Metadata) -> i64 {
+    let added = added_ns(path).unwrap_or(m.ctime() * 1_000_000_000 + m.ctime_nsec());
+    added.max(mtime_ns(m))
+}
+
 // ---------- token expansion ----------
 
 pub fn expand_tokens(tpl: &str, file: &Path, now: i64) -> String {
+    let now = local(now);
     let name = file
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -137,19 +206,22 @@ pub fn expand_tokens(tpl: &str, file: &Path, now: i64) -> String {
         .unwrap_or_else(|| "0 B".into());
     let date_created = md
         .as_ref()
-        .and_then(|m| file_epoch(m, "created_at"))
+        .and_then(|m| file_epoch(file, m, "created_at"))
+        .map(local)
         .map(epoch_to_ymd)
         .unwrap_or_else(|| format!("{}-{}-{}", y, m, d));
     let date_modified = md
         .as_ref()
-        .and_then(|m| file_epoch(m, "date_modified"))
+        .and_then(|m| file_epoch(file, m, "date_modified"))
+        .map(local)
         .map(epoch_to_ymd)
         .unwrap_or_else(|| format!("{}-{}-{}", y, m, d));
     // {fyear}/{fmonth}/{fday}: file creation date;
     // {year}/{month}/{day}: current date — both used in destination patterns
     let fc_date = md
         .as_ref()
-        .and_then(|m| file_epoch(m, "created_at"))
+        .and_then(|m| file_epoch(file, m, "created_at"))
+        .map(local)
         .map(|e| {
             let (yy, mm, dd) = civil_from_days(e.div_euclid(86400));
             (yy.to_string(), format!("{:02}", mm), format!("{:02}", dd))
@@ -313,49 +385,162 @@ pub fn detect_kind(path: &Path) -> &'static str {
     }
 }
 
-// ---------- where-from / quarantine metadata ----------
+// ---------- extended attributes ----------
 
-fn mdls_strings(path: &Path, attr: &str) -> Vec<String> {
-    let out = Command::new("/usr/bin/mdls")
-        .arg("-name")
-        .arg(attr)
-        .arg("-raw")
-        .arg(path)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if s.starts_with('(') {
-                // "(...,\n ...)" list form
-                s.trim_start_matches('(')
-                    .trim_end_matches(')')
-                    .split(',')
-                    .map(|x| x.trim().trim_matches('"').to_string())
-                    .filter(|x| !x.is_empty() && x != "null")
-                    .collect()
-            } else if s == "null" || s.is_empty() {
-                vec![]
-            } else {
-                vec![s.trim_matches('"').to_string()]
-            }
-        }
-        _ => vec![],
+const XATTR_TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+const XATTR_WHERE_FROM: &str = "com.apple.metadata:kMDItemWhereFroms";
+
+fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let (p, n) = (c_path(path)?, std::ffi::CString::new(name).ok()?);
+    let len = unsafe { libc::getxattr(p.as_ptr(), n.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+    if len <= 0 {
+        return None;
     }
+    let mut buf = vec![0u8; len as usize];
+    let got = unsafe {
+        libc::getxattr(p.as_ptr(), n.as_ptr(), buf.as_mut_ptr().cast(), buf.len(), 0, 0)
+    };
+    if got < 0 {
+        return None;
+    }
+    buf.truncate(got as usize);
+    Some(buf)
+}
+
+/// Strings of a plist-array xattr, the format Finder uses for tags and download sources.
+fn xattr_strings(path: &Path, name: &str) -> Vec<String> {
+    let Some(bytes) = get_xattr(path, name) else {
+        return vec![];
+    };
+    let xml = if bytes.starts_with(b"bplist") {
+        match plist_convert(&bytes, "xml1") {
+            Some(x) => x,
+            None => return vec![],
+        }
+    } else {
+        bytes
+    };
+    let xml = String::from_utf8_lossy(&xml).to_string();
+    let mut out = vec![];
+    let mut rest = xml.as_str();
+    while let Some(a) = rest.find("<string>") {
+        let Some(b) = rest[a..].find("</string>") else {
+            break;
+        };
+        out.push(xml_unescape(&rest[a + 8..a + b]));
+        rest = &rest[a + b + 9..];
+    }
+    out
 }
 
 fn quarantine_app(path: &Path) -> Option<String> {
-    let out = Command::new("/usr/bin/xattr")
-        .arg("-p")
-        .arg("com.apple.quarantine")
-        .arg(path)
-        .output()
-        .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let raw = get_xattr(path, "com.apple.quarantine")?;
     // format: "flag;timestamp;app-bundle-or-path;uuid"
-    s.split(';')
+    String::from_utf8_lossy(&raw)
+        .split(';')
         .nth(2)
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
+}
+
+// ---------- subprocesses ----------
+
+/// Run a helper to completion, or kill its whole process group after `secs`.
+/// Nothing the watcher starts may block it forever.
+fn run(cmd: &mut Command, secs: u64) -> Result<Output, String> {
+    use std::os::unix::process::CommandExt;
+    let child = cmd
+        .stdin(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let pid = child.id() as i32;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    match rx.recv_timeout(Duration::from_secs(secs)) {
+        Ok(out) => out.map_err(|e| e.to_string()),
+        Err(_) => {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            Err(format!("timed out after {} s", secs))
+        }
+    }
+}
+
+fn run_captured(cmd: &mut Command, secs: u64) -> Result<Output, String> {
+    run(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()), secs)
+}
+
+/// Files some process currently has open for writing, as (device, inode).
+/// Best effort: an lsof failure reads as "nothing is open".
+pub fn open_for_writing(paths: &[PathBuf]) -> HashSet<(u64, u64)> {
+    let mut busy = HashSet::new();
+    for chunk in paths.chunks(200) {
+        let mut cmd = Command::new("/usr/sbin/lsof");
+        cmd.args(["-nP", "-F", "aDi", "--"]).args(chunk);
+        let Ok(out) = run_captured(&mut cmd, 20) else {
+            continue;
+        };
+        let (mut writing, mut dev) = (false, 0);
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            match line.split_at_checked(1) {
+                Some(("a", mode)) => writing = matches!(mode, "w" | "u"),
+                Some(("D", d)) => {
+                    dev = u64::from_str_radix(d.trim_start_matches("0x"), 16).unwrap_or(0)
+                }
+                Some(("i", ino)) if writing => {
+                    busy.insert((dev, ino.parse().unwrap_or(0)));
+                }
+                _ => {}
+            }
+        }
+    }
+    busy
+}
+
+// ---------- text extraction for `contents` ----------
+
+/// Text of a file, or None when it has none we can read.
+fn file_text(path: &Path, ext: &str) -> Option<String> {
+    let text = match ext {
+        "pdf" => {
+            const JXA: &str = "ObjC.import('PDFKit'); function run(a) { \
+                const d = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(a[0])); \
+                return d.isNil() ? '' : ObjC.unwrap(d.string) || '' }";
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.args(["-l", "JavaScript", "-e", JXA]).arg(path);
+            stdout_text(&mut cmd)?
+        }
+        "doc" | "docx" | "rtf" | "odt" | "webarchive" => {
+            let mut cmd = Command::new("/usr/bin/textutil");
+            cmd.args(["-convert", "txt", "-stdout"]).arg(path);
+            stdout_text(&mut cmd)?
+        }
+        "xlsx" | "pptx" => {
+            let mut cmd = Command::new("/usr/bin/unzip");
+            cmd.arg("-p").arg(path).args(["xl/sharedStrings.xml", "ppt/slides/*.xml"]);
+            let xml = stdout_text(&mut cmd)?;
+            xml_unescape(&regex::Regex::new("<[^>]+>").ok()?.replace_all(&xml, " "))
+        }
+        _ => {
+            use std::io::Read;
+            let mut f = std::fs::File::open(path).ok()?;
+            let mut bytes = vec![0u8; 8192];
+            let n = f.read(&mut bytes).ok()?;
+            bytes.truncate(n);
+            if bytes.contains(&0) {
+                return None; // binary
+            }
+            f.read_to_end(&mut bytes).ok()?;
+            return Some(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn stdout_text(cmd: &mut Command) -> Option<String> {
+    let out = run_captured(cmd, 30).ok()?;
+    // unzip exits 11 when one of several patterns is absent, but still prints the rest
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 // ---------- condition evaluation ----------
@@ -383,10 +568,22 @@ pub fn value_variants(val: &str) -> Vec<String> {
     }
 }
 
+/// "is not a, b" has to exclude both; every other operator needs just one hit.
+fn is_negative(op: &str) -> bool {
+    matches!(op, "is_not" | "does_not_contain" | "not_starts_with" | "not_ends_with")
+}
+
 pub fn eval_condition(c: &Condition, path: &Path, cx: &Ctx) -> bool {
-    value_variants(&c.value)
-        .iter()
-        .any(|v| eval_one(c, v, path, cx))
+    if c.operator == "matches_regex" {
+        return eval_one(c, &c.value, path, cx); // commas belong to the pattern
+    }
+    let values = value_variants(&c.value);
+    let mut hits = values.iter().map(|v| eval_one(c, v, path, cx));
+    if is_negative(&c.operator) {
+        hits.all(|h| h)
+    } else {
+        hits.any(|h| h)
+    }
 }
 
 fn eval_one(c: &Condition, val: &str, path: &Path, cx: &Ctx) -> bool {
@@ -440,17 +637,16 @@ fn eval_one(c: &Condition, val: &str, path: &Path, cx: &Ctx) -> bool {
             }
         }
         "tags" => {
-            let tags = read_tags(path);
-            let v = val.to_ascii_lowercase();
-            match_any(&tags, &v, op)
+            // Finder stores "name\n<color index>"; people type just the name
+            let tags: Vec<String> = read_tags(path).iter().map(|t| tag_name(t).into()).collect();
+            match_any(&tags, val, op)
         }
         "color_label" => {
             // Finder color labels are stored as "<Name>\n<index>" tags.
             let labels = read_tags(path);
             let want = color_alias(val);
             let found = labels.iter().any(|t| {
-                let name = t.split('\n').next().unwrap_or("").trim().to_ascii_lowercase();
-                color_alias(&name) == want
+                color_alias(tag_name(t)) == want
             });
             if op == "is" {
                 found
@@ -461,57 +657,23 @@ fn eval_one(c: &Condition, val: &str, path: &Path, cx: &Ctx) -> bool {
             }
         }
         "contents" => {
-            // Rebuild reads plain text files (limit 100 MB like the original).
-            // PDF/Office/OCR extraction is not available in the rebuild.
-            let md = match path.metadata() {
-                Ok(m) => m,
-                Err(_) => return false,
-            };
+            const LIMIT: u64 = 100 * 1024 * 1024;
+            match path.metadata() {
+                Ok(m) if m.is_file() && m.len() <= LIMIT => {}
+                _ => return false,
+            }
             let ext = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
-            const TEXT_LIMIT_MB: u64 = 100; // original cap for text/PDF/office extraction
-            const IMAGE_OCR_LIMIT_MB: u64 = 25; // original cap for image OCR
-            if md.len() > TEXT_LIMIT_MB * 1024 * 1024 || md.is_dir() {
+            let Some(body) = file_text(path, &ext) else {
                 return false;
-            }
-            const IMAGE_EXTS: &[&str] = &[
-                "jpg", "jpeg", "png", "gif", "tiff", "tif", "heic", "heif", "webp", "bmp",
-            ];
-            if IMAGE_EXTS.contains(&ext.as_str()) && md.len() > IMAGE_OCR_LIMIT_MB * 1024 * 1024 {
-                return false; // original refuses images over the OCR cap; rebuild has no OCR at all
-            }
-            const PLAIN: &[&str] = &[
-                "txt", "md", "log", "csv", "json", "xml", "yml", "yaml", "html", "css", "js",
-                "ts", "py", "rs", "sh", "rtf",
-            ];
-            let body = if PLAIN.contains(&ext.as_str()) {
-                match std::fs::read_to_string(path) {
-                    Ok(b) => b,
-                    Err(_) => return false,
-                }
-            } else {
-                // PDF / Office / iWork: ask Spotlight for the extracted text
-                // (the original parses these itself; same result once indexed).
-                let Ok(o) = Command::new("/usr/bin/mdls")
-                    .args(["-name", "kMDItemTextContent", "-raw"])
-                    .arg(path)
-                    .output()
-                else {
-                    return false;
-                };
-                let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                if !o.status.success() || t.is_empty() || t == "(null)" || t == "null" {
-                    return false;
-                }
-                t
             };
             if op == "matches_regex" {
                 regex::Regex::new(val).map(|re| re.is_match(&body)).unwrap_or(false)
             } else {
-                let body = body.to_ascii_lowercase();
-                let v = val.to_ascii_lowercase();
+                let body = body.to_lowercase();
+                let v = val.to_lowercase();
                 match op {
                     "contains" => body.contains(&v),
                     "does_not_contain" => !body.contains(&v),
@@ -529,7 +691,7 @@ fn eval_one(c: &Condition, val: &str, path: &Path, cx: &Ctx) -> bool {
             let Some(md) = path.metadata().ok() else {
                 return false;
             };
-            let Some(t) = file_epoch(&md, c.kind.as_str()) else {
+            let Some(t) = file_epoch(path, &md, c.kind.as_str()) else {
                 return false;
             };
             match op {
@@ -540,25 +702,20 @@ fn eval_one(c: &Condition, val: &str, path: &Path, cx: &Ctx) -> bool {
                 _ => false,
             }
         }
-        "downloaded_from" => {
-            let urls = mdls_strings(path, "kMDItemWhereFroms");
-            match_any(&urls, val, op)
-        }
-        "where_from" => {
-            let urls = mdls_strings(path, "kMDItemWhereFroms");
-            match_any(&urls, val, op)
+        "downloaded_from" | "where_from" => {
+            match_any(&xattr_strings(path, XATTR_WHERE_FROM), val, op)
         }
         "downloaded_with" => {
             let Some(app) = quarantine_app(path) else {
-                return matches!(op, "is_not");
+                return is_negative(op);
             };
-            match op {
-                "is" => app.contains(val),
-                "is_not" => !app.contains(val),
-                "contains" => app.contains(val),
-                "does_not_contain" => !app.contains(val),
-                _ => false,
-            }
+            // "is Chrome" should match "Google Chrome"
+            let op = match op {
+                "is" => "contains",
+                "is_not" => "does_not_contain",
+                o => o,
+            };
+            match_str(&app, val, op, true)
         }
         _ => false,
     }
@@ -637,7 +794,6 @@ fn plist_array(tags: &[String]) -> Vec<u8> {
 /// plutil round-trip (stdin -> stdout); the system tool is the plist parser we ship with.
 fn plist_convert(bytes: &[u8], to: &str) -> Option<Vec<u8>> {
     use std::io::Write;
-    use std::process::Stdio;
     let mut child = Command::new("/usr/bin/plutil")
         .args(["-convert", to, "-o", "-", "-"])
         .stdin(Stdio::piped())
@@ -654,22 +810,6 @@ fn plist_convert(bytes: &[u8], to: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn hex_decode(s: &str) -> Vec<u8> {
-    let hx: Vec<u8> = s.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
-    hx.chunks(2)
-        .filter(|c| c.len() == 2)
-        .map(|c| {
-            let hi = (c[0] as char).to_digit(16).unwrap_or(0) as u8;
-            let lo = (c[1] as char).to_digit(16).unwrap_or(0) as u8;
-            hi * 16 + lo
-        })
-        .collect()
-}
-
-fn hex_encode(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{:02x}", x)).collect()
-}
-
 fn xml_unescape(s: &str) -> String {
     s.replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -679,60 +819,30 @@ fn xml_unescape(s: &str) -> String {
 }
 
 pub fn read_tags(path: &Path) -> Vec<String> {
-    let out = Command::new("/usr/bin/xattr")
-        .args(["-px", "com.apple.metadata:_kMDItemUserTags"])
-        .arg(path)
-        .output();
-    let Ok(o) = out else {
-        return vec![];
-    };
-    if !o.status.success() {
-        return vec![];
-    }
-    let bytes = hex_decode(&String::from_utf8_lossy(&o.stdout));
-    if bytes.is_empty() {
-        return vec![];
-    }
-    let xml = if bytes.starts_with(b"bplist") {
-        match plist_convert(&bytes, "xml1") {
-            Some(x) => x,
-            None => return vec![],
-        }
-    } else {
-        bytes
-    };
-    let xml = String::from_utf8_lossy(&xml).to_string();
-    let mut tags = vec![];
-    let mut rest = xml.as_str();
-    while let Some(a) = rest.find("<string>") {
-        let Some(b) = rest[a..].find("</string>") else {
-            break;
-        };
-        tags.push(xml_unescape(&rest[a + 8..a + b]));
-        rest = &rest[a + b + 9..];
-    }
-    tags
+    xattr_strings(path, XATTR_TAGS)
+}
+
+fn tag_name(tag: &str) -> &str {
+    tag.split('\n').next().unwrap_or("").trim()
 }
 
 fn write_tags(path: &Path, tags: &[String]) -> Result<(), String> {
-    if tags.is_empty() {
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-d", "com.apple.metadata:_kMDItemUserTags"])
-            .arg(path)
-            .status();
-        return Ok(());
-    }
-    let xml = plist_array(tags);
-    let bytes = plist_convert(&xml, "binary1").unwrap_or(xml);
-    let status = Command::new("/usr/bin/xattr")
-        .args(["-wx", "com.apple.metadata:_kMDItemUserTags", &hex_encode(&bytes)])
-        .arg(path)
-        .status()
-        .map_err(|e| e.to_string())?;
-    if status.success() {
+    let (p, n) = c_path(path)
+        .zip(std::ffi::CString::new(XATTR_TAGS).ok())
+        .ok_or("invalid path")?;
+    let rc = if tags.is_empty() {
+        unsafe { libc::removexattr(p.as_ptr(), n.as_ptr(), 0) }
+    } else {
+        let xml = plist_array(tags);
+        // Finder can't read XML here, so failing is better than writing it
+        let bytes = plist_convert(&xml, "binary1").ok_or("could not encode tags")?;
+        unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), bytes.as_ptr().cast(), bytes.len(), 0, 0) }
+    };
+    let err = io::Error::last_os_error();
+    if rc == 0 || (tags.is_empty() && err.raw_os_error() == Some(libc::ENOATTR)) {
         Ok(())
     } else {
-        Err("failed to write tags xattr".into())
+        Err(format!("Could not write tags: {}", err))
     }
 }
 
@@ -799,11 +909,24 @@ pub struct RunResult {
     pub outcome: Outcome,
     pub undo: Option<UndoInfo>,
     pub final_path: Option<String>,
-    /// files this run created (copies, archives); fed back into the queue so
-    /// later rules can process them too
-    #[allow(dead_code)]
+    /// files this run created (copies, archives, extracted folders)
     pub copies: Vec<String>,
+    /// failed before changing anything, for a reason that can clear up by itself
+    /// (drive unplugged, disk full): worth trying again later
+    pub retry: bool,
+    /// rules already finished with this file; a retry starts after them
+    pub done: Vec<String>,
 }
+
+/// A file to evaluate, plus the rules that must not see it: the ones that already
+/// handled it, or handled the file it was made from.
+pub struct Job {
+    pub path: PathBuf,
+    pub done: Vec<String>,
+}
+
+/// The skip reason when a rule finds the file already where it would put it.
+pub const ALREADY: &str = "already in place";
 
 fn depth_of(path: &Path, root: &Path) -> usize {
     let mut d = 0usize;
@@ -818,6 +941,10 @@ fn depth_of(path: &Path, root: &Path) -> usize {
     d
 }
 
+pub fn in_depth(rule: &Rule, root: &Path, path: &Path) -> bool {
+    depth_of(path, root) <= rule.max_depth() as usize
+}
+
 pub fn rule_matches(rule: &Rule, path: &Path, cx: &Ctx) -> (bool, Vec<(String, bool)>) {
     let mut preview = Vec::new();
     if rule.mandatory.is_empty() && rule.optional.is_empty() {
@@ -826,24 +953,15 @@ pub fn rule_matches(rule: &Rule, path: &Path, cx: &Ctx) -> (bool, Vec<(String, b
 
     // Mandatory conditions are ANDed *across* different fields but OR'd within the
     // same field + operator, so "extension is .stl / .3mf / .step" means any of them
-    // instead of an impossible all-at-once test.
-    let mut groups: Vec<(String, String, Vec<&Condition>)> = Vec::new();
-    for c in &rule.mandatory {
-        match groups
-            .iter_mut()
-            .find(|(k, o, _)| k == &c.kind && o == &c.operator)
-        {
-            Some((_, _, list)) => list.push(c),
-            None => groups.push((c.kind.clone(), c.operator.clone(), vec![c])),
-        }
-    }
-
-    let mut all = true;
+    // instead of an impossible all-at-once test. Negated rows stay ANDed: "is not pdf"
+    // plus "is not docx" excludes both.
+    let groups = mandatory_groups(rule);
     for (kind, op, conds) in &groups {
-        let hit = conds.iter().any(|c| eval_condition(c, path, cx));
+        let hit = group_hit(op, conds, path, cx);
         let label = if conds.len() > 1 {
             format!(
-                "ANY {} {} {}",
+                "{} {} {} {}",
+                if is_negative(op) { "MUST" } else { "ANY" },
                 kind_label(kind),
                 operator_label(op),
                 conds
@@ -861,7 +979,9 @@ pub fn rule_matches(rule: &Rule, path: &Path, cx: &Ctx) -> (bool, Vec<(String, b
             )
         };
         preview.push((label, hit));
-        all &= hit;
+        if !hit {
+            return (false, preview); // later groups may open the file: don't bother
+        }
     }
 
     // optional conditions: any one is enough
@@ -879,598 +999,695 @@ pub fn rule_matches(rule: &Rule, path: &Path, cx: &Ctx) -> (bool, Vec<(String, b
         ));
         opt_any |= m;
     }
-    (all && opt_any, preview)
+    (opt_any, preview)
+}
+
+type Group<'a> = (&'a str, &'a str, Vec<&'a Condition>);
+
+/// Conditions that need a subprocess or have to read the file.
+fn is_costly(kind: &str) -> bool {
+    matches!(
+        kind,
+        "contents" | "tags" | "color_label" | "downloaded_from" | "where_from"
+    )
+}
+
+fn mandatory_groups(rule: &Rule) -> Vec<Group<'_>> {
+    let mut groups: Vec<Group> = Vec::new();
+    for c in &rule.mandatory {
+        match groups
+            .iter_mut()
+            .find(|(k, o, _)| *k == c.kind && *o == c.operator)
+        {
+            Some((_, _, list)) => list.push(c),
+            None => groups.push((&c.kind, &c.operator, vec![c])),
+        }
+    }
+    groups.sort_by_key(|(k, _, _)| is_costly(k));
+    groups
+}
+
+fn group_hit(op: &str, conds: &[&Condition], path: &Path, cx: &Ctx) -> bool {
+    let mut hits = conds.iter().map(|c| eval_condition(c, path, cx));
+    if is_negative(op) {
+        hits.all(|h| h)
+    } else {
+        hits.any(|h| h)
+    }
+}
+
+/// Cheap pre-check: false only when no automatic rule can possibly want this file.
+pub fn may_match(rules: &[Rule], root: &Path, path: &Path) -> bool {
+    let cx = Ctx { now: now_epoch() };
+    rules.iter().any(|r| {
+        r.enabled
+            && r.auto_run
+            && in_depth(r, root, path)
+            && mandatory_groups(r)
+                .iter()
+                .filter(|(k, _, _)| !is_costly(k))
+                .all(|(_, op, conds)| group_hit(op, conds, path, &cx))
+    })
 }
 
 fn conflict_mode(params: &std::collections::BTreeMap<String, String>) -> &str {
     params.get("conflict").map(|s| s.as_str()).unwrap_or("rename")
 }
 
+fn exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok() // unlike Path::exists, sees broken symlinks
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 fn unique_dest(dest: &Path) -> PathBuf {
-    if !dest.exists() {
+    if !exists(dest) {
         return dest.to_path_buf();
     }
-    let stem = dest
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let ext = dest
-        .extension()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let dir = dest.parent().unwrap_or(Path::new("."));
-    for n in 1..1000 {
-        let cand = if ext.is_empty() {
-            dir.join(format!("{} ({})", stem, n))
-        } else {
-            dir.join(format!("{} ({}).{}", stem, n, ext))
-        };
-        if !cand.exists() {
-            return cand;
-        }
-    }
-    dest.to_path_buf()
-}
-
-fn do_move(src: &Path, dest_dir: &Path, file_name: &Path, mode: &str, now: i64) -> Result<(PathBuf, bool), String> {
-    std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
-    let mut target = dest_dir.join(file_name);
-    if target.exists() {
-        match mode {
-            "skip" => return Err("__skip__".into()),
-            "replace" => {
-                std::fs::remove_file(&target).map_err(|e| e.to_string())?;
-                std::fs::rename(src, &target).map_err(|e| e.to_string())?;
-                return Ok((target, false));
-            }
-            _ => target = unique_dest(&target), // rename
-        }
-    }
-    std::fs::rename(src, &target)
-        .or_else(|_| {
-            std::fs::copy(src, &target).map_err(|e: std::io::Error| e.to_string())?;
-            std::fs::remove_file(src).map_err(|e| e.to_string())
+    let (stem, ext) = split_extension(&dest.file_name().unwrap_or_default().to_string_lossy());
+    (1u64..)
+        .map(|n| {
+            dest.with_file_name(if ext.is_empty() {
+                format!("{} ({})", stem, n)
+            } else {
+                format!("{} ({}).{}", stem, n, ext)
+            })
         })
-        .map(|_| (target.clone(), false))
-        .map_err(|e: String| e)?;
-    let _ = now;
-    Ok((target, false))
+        .find(|c| !exists(c))
+        .expect("unbounded range")
 }
 
-/// Apply one rule's actions to a file. Returns per-action summaries and undo info.
-#[allow(clippy::too_many_arguments)]
-fn apply_actions(
-    rule: &Rule,
-    path: &Path,
-    dry_run: bool,
-    cx: &Ctx,
-) -> (Vec<String>, Outcome, Option<UndoInfo>, Option<PathBuf>, Vec<String>) {
-    let mut summary = vec![];
-    let mut undo = UndoInfo {
-        move_from: None,
-        move_to: None,
-        copy_created: None,
-        renamed_from: None,
-        tags_before: None,
-        restored_path: None,
+/// Name of the external drive `path` lives on, when that drive isn't connected.
+pub fn missing_drive(path: &Path) -> Option<String> {
+    let name = path.strip_prefix("/Volumes").ok()?.components().next()?;
+    let mount = Path::new("/Volumes").join(name);
+    let is_link = std::fs::symlink_metadata(&mount).is_ok_and(|m| m.is_symlink());
+    let mounted = match (std::fs::metadata(&mount), std::fs::metadata("/Volumes")) {
+        // a leftover plain folder in /Volumes is not the drive
+        (Ok(m), Ok(v)) => is_link || m.dev() != v.dev(),
+        _ => false,
     };
-    let mut has_undo = false;
-    // path the file started at, for undo; never rewritten by later actions
-    undo.restored_path = Some(path.to_string_lossy().to_string());
-    let mut cur = path.to_path_buf();
-    let mut copies = vec![];
-    let mut needs_confirm: Option<String> = None;
+    (!mounted).then(|| name.as_os_str().to_string_lossy().into_owned())
+}
 
-    for a in &rule.actions {
-        let p = &a.params;
-        match a.kind.as_str() {
-            "move_to_folder" | "copy_to_folder" => {
-                let dest_tpl = p.get("destination").cloned().unwrap_or_default();
-                if dest_tpl.trim().is_empty() {
-                    summary.push("Destination path cannot be empty".into());
-                    return (summary, Outcome::Failed("Destination path cannot be empty".into()), Some(undo), Some(cur), copies);
-                }
-                let dest_dir = expand_path(&dest_tpl, &cur, cx.now);
-                let mode = conflict_mode(p);
-                if a.kind == "move_to_folder" {
-                    if dry_run {
-                        summary.push(format!("Move to {}", dest_dir.display()));
-                        continue;
-                    }
-                    match do_move(&cur, &dest_dir, &Path::new(cur.file_name().unwrap_or_default()), mode, cx.now) {
-                        Ok((target, _)) => {
-                            summary.push(format!("Moved to {}", target.display()));
-                            undo.move_from = Some(target.to_string_lossy().to_string());
-                            undo.move_to = Some(cur.to_string_lossy().to_string());
-                            has_undo = true;
-                            cur = target;
-                        }
-                        Err(e) if e == "__skip__" => {
-                            summary.push(format!("Skip — a file already exists at {}", dest_dir.join(cur.file_name().unwrap_or_default()).display()));
-                            return (summary, Outcome::Skipped("a file already exists there".into()), None, Some(cur), copies);
-                        }
-                        Err(e) => {
-                            summary.push(e.clone());
-                            return (summary, Outcome::Failed(e), None, Some(cur), copies);
-                        }
-                    }
-                } else {
-                    let target = if dest_dir.join(cur.file_name().unwrap_or_default()).exists() {
-                        match mode {
-                            "skip" => {
-                                summary.push(format!("Skip — file already exists in {}", dest_dir.display()));
-                                return (summary, Outcome::Skipped("file already exists in destination".into()), None, Some(cur), copies);
-                            }
-                            "replace" => dest_dir.join(cur.file_name().unwrap_or_default()),
-                            _ => unique_dest(&dest_dir.join(cur.file_name().unwrap_or_default())),
-                        }
-                    } else {
-                        dest_dir.join(cur.file_name().unwrap_or_default())
-                    };
-                    if dry_run {
-                        summary.push(format!("Copy to {}", target.display()));
-                        continue;
-                    }
-                    let _ = std::fs::create_dir_all(&dest_dir);
-                    match std::fs::copy(&cur, &target) {
-                        Ok(_) => {
-                            summary.push(format!("Copied to {}", target.display()));
-                            undo.copy_created = Some(target.to_string_lossy().to_string());
-                            has_undo = true;
-                            copies.push(target.to_string_lossy().to_string());
-                        }
-                        Err(e) => {
-                            summary.push(e.to_string());
-                            return (summary, Outcome::Failed(e.to_string()), None, Some(cur), copies);
-                        }
-                    }
-                }
+fn ensure_dir(dir: &Path) -> Result<(), String> {
+    if let Some(drive) = missing_drive(dir) {
+        return Err(format!("Drive \u{201c}{}\u{201d} isn't connected", drive));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Can't use {}: {}", dir.display(), e))
+}
+
+/// rename(2) that refuses to overwrite, atomically where the filesystem can.
+fn rename_excl(src: &Path, dst: &Path) -> io::Result<()> {
+    let (Some(a), Some(b)) = (c_path(src), c_path(dst)) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let e = io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(libc::ENOTSUP | libc::EINVAL) if exists(dst) => {
+            Err(io::ErrorKind::AlreadyExists.into())
+        }
+        Some(libc::ENOTSUP | libc::EINVAL) => std::fs::rename(src, dst),
+        _ => Err(e),
+    }
+}
+
+fn remove_any(p: &Path) -> io::Result<()> {
+    if std::fs::symlink_metadata(p)?.is_dir() {
+        std::fs::remove_dir_all(p)
+    } else {
+        std::fs::remove_file(p)
+    }
+}
+
+/// Copy to a hidden sibling of `target`, verify, then rename into place, so a crash,
+/// a full disk or a yanked drive never leaves a half-written file under a real name.
+fn copy_into_place(src: &Path, target: &Path, replace: bool) -> io::Result<()> {
+    let tmp = target.with_file_name(format!(".riverrun-{}-{}.partial", std::process::id(), new_id()));
+    let before = std::fs::symlink_metadata(src)?;
+    let copied = (|| {
+        if before.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(src)?, &tmp)?;
+        } else if before.is_dir() {
+            let out = run_captured(Command::new("/usr/bin/ditto").arg(src).arg(&tmp), 3600)
+                .map_err(io::Error::other)?;
+            if !out.status.success() {
+                return Err(io::Error::other("could not copy the folder"));
             }
-            "move_to_trash" => {
-                if dry_run {
-                    summary.push("Move to Trash".into());
-                    continue;
-                }
-                let trash = shellexpand("~/.Trash");
-                match do_move(&cur, Path::new(&trash), &Path::new(cur.file_name().unwrap_or_default()), "rename", cx.now) {
-                    Ok((target, _)) => {
-                        summary.push(format!("Moved to Trash ({})", target.display()));
-                        undo.move_from = Some(target.to_string_lossy().to_string());
-                        undo.move_to = Some(cur.to_string_lossy().to_string());
-                        has_undo = true;
-                        cur = target;
-                    }
-                    Err(e) => {
-                        summary.push(e.clone());
-                        return (summary, Outcome::Failed(e), None, Some(cur), copies);
-                    }
-                }
+        } else {
+            std::fs::copy(src, &tmp)?;
+            std::fs::File::open(&tmp)?.sync_all()?;
+            let after = std::fs::symlink_metadata(src)?;
+            if std::fs::metadata(&tmp)?.len() != before.len()
+                || after.len() != before.len()
+                || mtime_ns(&after) != mtime_ns(&before)
+            {
+                return Err(io::Error::other("the file changed while it was being copied"));
             }
-            "delete" => {
-                needs_confirm = Some("Permanently delete".into());
-                if dry_run {
-                    summary.push("Delete permanently".into());
-                    continue;
-                }
-                let is_dir = cur.is_dir();
-                let r = if is_dir {
-                    std::fs::remove_dir_all(&cur)
-                } else {
-                    std::fs::remove_file(&cur)
-                };
-                match r {
-                    Ok(_) => {
-                        summary.push("Deleted permanently".into());
-                        // irreversible like the original: applied, no undo
-                        return (summary, Outcome::Applied, None, None, copies);
-                    }
-                    Err(e) => {
-                        summary.push(e.to_string());
-                        return (summary, Outcome::Failed(e.to_string()), None, Some(cur), copies);
-                    }
-                }
-            }
-            "rename" => {
-                let tpl = p.get("pattern").cloned().unwrap_or_default();
-                if tpl.trim().is_empty() {
-                    let m = "Rename pattern cannot be empty".to_string();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                let mut new_name = expand_tokens(&tpl, &cur, cx.now);
-                // original appends the original extension unless the pattern used {extension}
-                if !tpl.contains("{extension}") && !tpl.contains("{ext}") {
-                    let orig_ext = cur
-                        .extension()
-                        .map(|e| e.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let ends_with_ext = !orig_ext.is_empty()
-                        && new_name.to_ascii_lowercase().ends_with(&format!(".{}", orig_ext.to_ascii_lowercase()));
-                    if !ends_with_ext {
-                        if !orig_ext.is_empty() {
-                            new_name.push('.');
-                            new_name.push_str(&orig_ext);
-                        }
-                    }
-                }
-                // optional clean_file_name param: kebab-case slug
-                if p.get("clean_file_name").map(|v| v == "1").unwrap_or(false) {
-                    new_name = clean_file_name(&new_name);
-                }
-                if new_name.contains('/') || new_name.is_empty() {
-                    let m: String = "rename pattern produced an invalid filename".into();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                let dest = cur.with_file_name(&new_name);
-                if dry_run {
-                    summary.push(format!("Rename to {}", new_name));
-                    continue;
-                }
-                let target = if dest.exists() { unique_dest(&dest) } else { dest };
-                match std::fs::rename(&cur, &target) {
-                    Ok(_) => {
-                        summary.push(format!("Renamed to {}", target.file_name().unwrap_or_default().to_string_lossy()));
-                        undo.renamed_from = Some(target.to_string_lossy().to_string());
-                        has_undo = true;
-                        cur = target;
-                    }
-                    Err(e) => {
-                        summary.push(e.to_string());
-                        return (summary, Outcome::Failed(e.to_string()), None, Some(cur), copies);
-                    }
-                }
-            }
-            "add_tag" | "remove_tag" => {
-                let tags: Vec<String> = p
-                    .get("tags")
-                    .cloned()
-                    .unwrap_or_default()
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if tags.is_empty() {
-                    let m = "At least one tag is required".to_string();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                if undo.tags_before.is_none() {
-                    undo.tags_before = Some(read_tags(&cur).join("\u{1}"));
-                    has_undo = true;
-                }
-                if dry_run {
-                    summary.push(format!("{} {:?}", if a.kind == "add_tag" { "Add tags" } else { "Remove tags" }, tags));
-                    continue;
-                }
-                let mut cur_tags = read_tags(&cur);
-                if a.kind == "add_tag" {
-                    for t in tags {
-                        if !cur_tags.contains(&t) {
-                            cur_tags.push(t);
-                        }
-                    }
-                } else {
-                    // remove tags case-insensitively
-                    let lower: Vec<String> = tags.iter().map(|t| t.to_ascii_lowercase()).collect();
-                    cur_tags.retain(|t| !lower.contains(&t.to_ascii_lowercase()));
-                }
-                if let Err(e) = write_tags(&cur, &cur_tags) {
-                    summary.push(e.clone());
-                    return (summary, Outcome::Failed(e), None, Some(cur), copies);
-                }
-                summary.push(format!("Tags now: {}", cur_tags.join(", ")));
-            }
-            "set_color_label" => {
-                let label = p.get("label").cloned().unwrap_or_default();
-                if undo.tags_before.is_none() {
-                    undo.tags_before = Some(read_tags(&cur).join("\u{1}"));
-                    has_undo = true;
-                }
-                if dry_run {
-                    summary.push(if label == "clear" { "Clear color label".into() } else { format!("Set color label to {}", label) });
-                    continue;
-                }
-                let mut tags = read_tags(&cur);
-                tags.retain(|t| {
-                    let is_color = t.contains('\n')
-                        && LABEL_INDEX.iter().any(|(n, i)| t.ends_with(&format!("\n{}", i)) || t.trim() == *n);
-                    !is_color
-                });
-                if label != "clear" {
-                    tags.push(format!("{}\n{}", capitalize(&label), color_index(&label)));
-                }
-                if let Err(e) = write_tags(&cur, &tags) {
-                    summary.push(e.clone());
-                    return (summary, Outcome::Failed(e), None, Some(cur), copies);
-                }
-                summary.push(if label == "clear" { "Cleared color label".into() } else { format!("Set color label to {}", label) });
-            }
-            "run_script" => {
-                let script = p.get("script").cloned().unwrap_or_default();
-                if dry_run {
-                    summary.push("Would run bash script (skipped in Dry Run)".into());
-                    continue;
-                }
-                // 60 s timeout
-                match spawn_with_timeout("/bin/bash", &["-c", &script], &cur, 60.0) {
-                    Ok(()) => summary.push("Ran script".into()),
-                    Err(e) => {
-                        summary.push(e.clone());
-                        return (summary, Outcome::Failed(e), None, Some(cur), copies);
-                    }
-                }
-            }
-            "run_shortcut" => {
-                let name = p.get("shortcut_name").cloned().unwrap_or_default();
-                if name.is_empty() {
-                    let m: String = "RunShortcut requires 'shortcut_name' param".into();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                if dry_run {
-                    summary.push(format!("Would run shortcut {}", name));
-                    continue;
-                }
-                // 60 s timeout
-                let mut args: Vec<&str> = vec!["run", &name];
-                let passes = p.get("pass_file").map(|v| v == "1").unwrap_or(false);
-                let cur_s = cur.to_string_lossy().to_string();
-                if passes {
-                    args.push("--input-file");
-                    args.push(&cur_s);
-                }
-                match spawn_with_timeout("/usr/bin/shortcuts", &args, Path::new(""), 60.0) {
-                    Ok(()) => summary.push(format!("Ran shortcut {}", name)),
-                    Err(e) => {
-                        summary.push(e.clone());
-                        return (summary, Outcome::Failed(e), None, Some(cur), copies);
-                    }
-                }
-            }
-            "compress" => {
-                let dest_tpl = p.get("destination").cloned().unwrap_or_default();
-                let name_tpl = p.get("archive_name").cloned().unwrap_or_default();
-                let base = if name_tpl.trim().is_empty() {
-                    format!("{}.zip", cur.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
-                } else {
-                    expand_tokens(&name_tpl, &cur, cx.now)
-                };
-                if base.len() > 255 {
-                    let m: String = "Archive name is too long (maximum 255 bytes including .zip).".into();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                let dest_dir = if dest_tpl.trim().is_empty() {
-                    cur.parent().unwrap_or(Path::new(".")).to_path_buf()
-                } else {
-                    expand_path(&dest_tpl, &cur, cx.now)
-                };
-                if dest_dir.starts_with(&cur) && cur.is_dir() {
-                    let m: String = "Choose an archive destination outside the source folder.".into();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                let archive = unique_dest(&dest_dir.join(&base));
-                if dry_run {
-                    summary.push(format!("Compress to {}", archive.display()));
-                    continue;
-                }
-                let _ = std::fs::create_dir_all(&dest_dir);
-                let status = Command::new("/usr/bin/ditto")
-                    .arg("-c")
-                    .arg("-k")
-                    .arg("--sequesterRsrc")
-                    .arg("--keepParent")
-                    .arg(&cur)
-                    .arg(&archive)
-                    .status();
-                match status {
-                    Ok(s) if s.success() => {
-                        summary.push(format!("Compressed to {}", archive.display()));
-                        undo.copy_created = Some(archive.to_string_lossy().to_string());
-                        has_undo = true;
-                        copies.push(archive.to_string_lossy().to_string());
-                        if p.get("delete_source").map(|v| v == "1").unwrap_or(false) {
-                            needs_confirm = Some("Permanently delete source after compression".into());
-                            let del = if cur.is_dir() {
-                                std::fs::remove_dir_all(&cur)
-                            } else {
-                                std::fs::remove_file(&cur)
-                            };
-                            match del {
-                                Ok(_) => {
-                                    summary.push("Source deleted after compression".into());
-                                    cur = archive.clone();
-                                }
-                                Err(e) => {
-                                    let m = format!("but the source could not be deleted: {}", e);
-                                    summary.push(m.clone());
-                                    return (summary, Outcome::NeedsConfirmation(m), Some(undo), Some(archive), copies);
-                                }
-                            }
-                        }
-                    }
-                    Ok(s) => {
-                        let m = format!("Could not create ZIP archive. The source was kept. (status {})", s.code().unwrap_or(-1));
-                        summary.push(m.clone());
-                        return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                    }
-                    Err(e) => {
-                        summary.push(e.to_string());
-                        return (summary, Outcome::Failed(e.to_string()), None, Some(cur), copies);
-                    }
-                }
-            }
-            "uncompress" => {
-                let is_zip = cur
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_ascii_lowercase() == "zip")
-                    .unwrap_or(false);
-                if !is_zip {
-                    let m: String = "Only ZIP archives can be uncompressed right now.".into();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Skipped("not a ZIP archive".into()), None, Some(cur), copies);
-                }
-                let out_dir = cur.with_file_name(format!(
-                    "{}.riverrun-uncompress-{}",
-                    cur.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-                    format_ts(cx.now)
-                ));
-                if dry_run {
-                    summary.push(format!("Uncompress to {}", out_dir.display()));
-                    continue;
-                }
-                let status = Command::new("/usr/bin/ditto")
-                    .arg("-x")
-                    .arg("-k")
-                    .arg(&cur)
-                    .arg(&out_dir)
-                    .status();
-                match status {
-                    Ok(s) if s.success() => {
-                        // archives are built with --keepParent, so a single-file
-                        // archive unpacks into one wrapper folder: flatten it
-                        flatten_single_dir(&out_dir);
-                        summary.push(format!("Uncompressed to {}", out_dir.display()));
-                        undo.copy_created = Some(out_dir.to_string_lossy().to_string());
-                        has_undo = true;
-                        copies.push(out_dir.to_string_lossy().to_string());
-                    }
-                    Ok(s) => {
-                        let m = format!("Could not uncompress ZIP archive (status {}).", s.code().unwrap_or(-1));
-                        summary.push(m.clone());
-                        return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                    }
-                    Err(e) => {
-                        summary.push(e.to_string());
-                        return (summary, Outcome::Failed(e.to_string()), None, Some(cur), copies);
-                    }
-                }
-            }
-            "import_to_library" => {
-                // library_type defaults to "music"
-                let lib = p
-                    .get("library_type")
-                    .cloned()
-                    .unwrap_or_else(|| "music".into());
-                if !["photos", "music", "tv"].contains(&lib.as_str()) {
-                    let m: String = "Import to Library requires a 'library_type' parameter".into();
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                let playlist = p.get("target_playlist").cloned().unwrap_or_default();
-                if dry_run {
-                    summary.push(format!("Would import into {}", lib));
-                    continue;
-                }
-                let app = match lib.as_str() {
-                    "photos" => "Photos",
-                    "music" => "Music",
-                    _ => "TV",
-                };
-                // escape backslashes then quotes for AppleScript
-                let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
-                let esc_path = esc(&cur.to_string_lossy());
-                let script_body = if lib == "photos" {
-                    if playlist.is_empty() {
-                        format!("tell application \"Photos\" to import POSIX file \"{}\"", esc_path)
-                    } else {
-                        format!(
-                            "tell application \"Photos\" to import POSIX file \"{}\" into album \"{}\"",
-                            esc_path,
-                            esc(&playlist)
-                        )
-                    }
-                } else if playlist.is_empty() {
-                    format!("tell application \"{}\" to add POSIX file \"{}\"", app, esc_path)
-                } else {
-                    format!(
-                        "tell application \"{}\" to add POSIX file \"{}\" to playlist \"{}\"",
-                        app,
-                        esc_path,
-                        esc(&playlist)
-                    )
-                };
-                let _ = &script_body;
-                let out = Command::new("/usr/bin/osascript")
-                    .arg("-e")
-                    .arg(&script_body)
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => summary.push(format!("Imported into {}", app)),
-                    Ok(o) => {
-                        let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        let m = if err.contains("-1743") || err.contains("Not authorized") {
-                            format!(
-                                "macOS blocked Apple events to {}. Allow Riverrun under System Settings \u{2192} Privacy & Security \u{2192} Automation, then retry.",
-                                app
-                            )
-                        } else {
-                            format!("Import failed: {}", err)
-                        };
-                        summary.push(m.clone());
-                        return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                    }
-                    Err(e) => {
-                        summary.push(e.to_string());
-                        return (summary, Outcome::Failed(e.to_string()), None, Some(cur), copies);
-                    }
-                }
-            }
-            "open_application" | "pass_file_to_application" => {
-                let app = p.get("application_path").cloned().unwrap_or_default();
-                if app.trim().is_empty() {
-                    let m = if a.kind == "open_application" {
-                        "Open Application requires 'application_path' param".to_string()
-                    } else {
-                        "Application cannot be empty".to_string()
-                    };
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                if dry_run {
-                    summary.push(format!("Would open {}", app));
-                    continue;
-                }
-                let app_path = shellexpand(&app);
-                if app_path.contains('/') && !Path::new(&app_path).exists() {
-                    let m = format!("Application not found at {}", app);
-                    summary.push(m.clone());
-                    return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                }
-                let passes_file = a.kind == "pass_file_to_application"
-                    || p.get("pass_file").map(|v| v == "1").unwrap_or(false);
-                let r = if passes_file {
-                    Command::new("/usr/bin/open").arg("-a").arg(&app_path).arg(&cur).output()
-                } else {
-                    Command::new("/usr/bin/open").arg("-a").arg(&app_path).output()
-                };
-                match r {
-                    Ok(o) if o.status.success() => summary.push(format!("Opened {}", app)),
-                    Ok(o) => {
-                        let m = format!("Application not found at {} ({})", app, String::from_utf8_lossy(&o.stderr).trim());
-                        summary.push(m.clone());
-                        return (summary, Outcome::Failed(m), None, Some(cur), copies);
-                    }
-                    Err(e) => {
-                        summary.push(e.to_string());
-                        return (summary, Outcome::Failed(e.to_string()), None, Some(cur), copies);
-                    }
-                }
-            }
-            _ => {}
+        }
+        if replace {
+            std::fs::rename(&tmp, target)
+        } else {
+            rename_excl(&tmp, target)
+        }
+    })();
+    if copied.is_err() {
+        let _ = remove_any(&tmp);
+    }
+    copied
+}
+
+/// Move a file, across volumes if need be. The source is removed only once a complete
+/// copy is in place, and nothing is overwritten unless `replace`.
+fn move_file(src: &Path, target: &Path, replace: bool) -> io::Result<()> {
+    let renamed = if replace {
+        std::fs::rename(src, target)
+    } else {
+        rename_excl(src, target)
+    };
+    match renamed {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+        other => return other,
+    }
+    copy_into_place(src, target, replace)?;
+    remove_any(src).inspect_err(|_| {
+        if !replace {
+            let _ = remove_any(target); // still have the source: don't leave a duplicate
+        }
+    })
+}
+
+/// Put `src` at `dest`, stepping to "name (n)" when something is already there.
+fn place_unique(dest: &Path, put: impl Fn(&Path) -> io::Result<()>) -> Result<PathBuf, String> {
+    loop {
+        let target = unique_dest(dest);
+        match put(&target) {
+            Ok(()) => return Ok(target),
+            // lost a race for that name: pick the next one
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
         }
     }
-    let outcome = if !needs_confirm.is_none() && dry_run {
-        Outcome::NeedsConfirmation(needs_confirm.unwrap())
-    } else if has_undo || !summary.is_empty() {
-        Outcome::Applied
-    } else {
-        Outcome::Skipped("no actions configured".into())
+}
+
+fn move_to_trash(src: &Path) -> Result<PathBuf, String> {
+    let trash = PathBuf::from(shellexpand("~/.Trash"));
+    ensure_dir(&trash)?;
+    let dest = trash.join(src.file_name().unwrap_or_default());
+    place_unique(&dest, |t| move_file(src, t, false))
+}
+
+// ---------- applying one rule ----------
+
+/// Why a rule stopped partway through its actions.
+enum Stop {
+    /// `retry`: the cause can clear up by itself (see `RunResult::retry`)
+    Fail { msg: String, retry: bool },
+    Skip(String),
+    /// the file is gone for good
+    Deleted,
+}
+
+fn fail<T>(msg: impl Into<String>) -> Result<T, Stop> {
+    Err(Stop::Fail { msg: msg.into(), retry: false })
+}
+
+/// For file operations, where a later attempt can succeed.
+fn later(msg: impl ToString) -> Stop {
+    Stop::Fail { msg: msg.to_string(), retry: true }
+}
+
+struct Progress {
+    cur: PathBuf,
+    summary: Vec<String>,
+    undo: UndoInfo,
+    has_undo: bool,
+    /// something happened (or would happen, in a dry run)
+    did: bool,
+    /// the original is gone: undo would only make things worse
+    irreversible: bool,
+    needs_confirm: Option<String>,
+    copies: Vec<String>,
+}
+
+impl Progress {
+    fn did(&mut self, line: String) {
+        self.summary.push(line);
+        self.did = true;
+    }
+
+    fn created(&mut self, path: &Path) {
+        let p = path.to_string_lossy().to_string();
+        self.undo.created.push(p.clone());
+        self.has_undo = true;
+        self.copies.push(p);
+    }
+}
+
+struct Applied {
+    summary: Vec<String>,
+    outcome: Outcome,
+    undo: Option<UndoInfo>,
+    /// None once the file is deleted
+    path: Option<PathBuf>,
+    copies: Vec<String>,
+    retry: bool,
+}
+
+/// Apply one rule's actions to a file.
+fn apply_actions(rule: &Rule, path: &Path, dry_run: bool, cx: &Ctx) -> Applied {
+    let mut st = Progress {
+        cur: path.to_path_buf(),
+        summary: vec![],
+        undo: UndoInfo {
+            // path the file started at, for undo; never rewritten by later actions
+            restored_path: Some(path.to_string_lossy().to_string()),
+            ..Default::default()
+        },
+        has_undo: false,
+        did: false,
+        irreversible: false,
+        needs_confirm: None,
+        copies: vec![],
     };
-    let u = if has_undo { Some(undo) } else { None };
-    (summary, outcome, u, Some(cur), copies)
+    let mut stop = None;
+    for a in &rule.actions {
+        if let Err(s) = apply_action(a, &mut st, dry_run, cx) {
+            stop = Some(s);
+            break;
+        }
+    }
+    let mut retry = false;
+    let mut path = Some(st.cur);
+    let outcome = match stop {
+        Some(Stop::Deleted) => {
+            path = None;
+            st.irreversible = true;
+            Outcome::Applied
+        }
+        Some(Stop::Fail { msg, retry: r }) => {
+            retry = r && !st.did; // a half-applied rule must not start over
+            st.summary.push(msg.clone());
+            Outcome::Failed(msg)
+        }
+        Some(Stop::Skip(msg)) => {
+            st.summary.push(format!("Skip \u{2014} {}", msg));
+            Outcome::Skipped(msg)
+        }
+        None => match st.needs_confirm {
+            Some(m) if dry_run => Outcome::NeedsConfirmation(m),
+            _ if st.did => Outcome::Applied,
+            _ => Outcome::Skipped(ALREADY.into()),
+        },
+    };
+    Applied {
+        summary: st.summary,
+        outcome,
+        undo: (st.has_undo && !st.irreversible && !dry_run).then_some(st.undo),
+        path,
+        copies: st.copies,
+        retry,
+    }
+}
+
+fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Result<(), Stop> {
+    let param = |k: &str| a.params.get(k).map(|s| s.as_str()).unwrap_or_default();
+    let flag = |k: &str| param(k) == "1";
+    let cur = st.cur.clone();
+    let file_name = cur.file_name().unwrap_or_default().to_os_string();
+    let stem = cur.file_stem().unwrap_or_default().to_string_lossy().to_string();
+
+    match a.kind.as_str() {
+        "move_to_folder" | "copy_to_folder" => {
+            if param("destination").trim().is_empty() {
+                return fail("Destination path cannot be empty");
+            }
+            let moving = a.kind == "move_to_folder";
+            let dir = expand_path(param("destination"), &cur, cx.now);
+            let dest = dir.join(&file_name);
+            let mode = conflict_mode(&a.params);
+            if same_file(&cur, &dest) {
+                st.summary.push(format!("Already in {}", dir.display()));
+                return Ok(());
+            }
+            if mode == "skip" && exists(&dest) {
+                return Err(Stop::Skip(format!("a file already exists at {}", dest.display())));
+            }
+            if dry_run {
+                if let Some(drive) = missing_drive(&dir) {
+                    return fail(format!("Drive \u{201c}{}\u{201d} isn't connected", drive));
+                }
+                st.did(format!("{} to {}", if moving { "Move" } else { "Copy" }, dir.display()));
+                return Ok(());
+            }
+            ensure_dir(&dir).map_err(later)?;
+            let replace = mode == "replace";
+            if replace && dest.is_dir() {
+                return fail(format!("{} is a folder, not replacing it", dest.display()));
+            }
+            let put = |target: &Path| {
+                if moving {
+                    move_file(&cur, target, replace)
+                } else {
+                    copy_into_place(&cur, target, replace)
+                }
+            };
+            let target = if replace {
+                put(&dest).map(|_| dest).map_err(later)?
+            } else {
+                place_unique(&dest, put).map_err(later)?
+            };
+            if moving {
+                st.did(format!("Moved to {}", target.display()));
+                st.has_undo = true;
+                st.cur = target;
+            } else {
+                st.did(format!("Copied to {}", target.display()));
+                st.created(&target);
+            }
+        }
+        "move_to_trash" => {
+            if dry_run {
+                st.did("Move to Trash".into());
+                return Ok(());
+            }
+            let target = move_to_trash(&cur).map_err(later)?;
+            st.did(format!("Moved to Trash ({})", target.display()));
+            st.has_undo = true;
+            st.cur = target;
+        }
+        "delete" => {
+            st.needs_confirm = Some("Permanently delete".into());
+            if dry_run {
+                st.did("Delete permanently".into());
+                return Ok(());
+            }
+            remove_any(&cur).map_err(later)?;
+            st.did("Deleted permanently".into());
+            return Err(Stop::Deleted);
+        }
+        "rename" => {
+            let tpl = param("pattern");
+            if tpl.trim().is_empty() {
+                return fail("Rename pattern cannot be empty");
+            }
+            let mut new_name = expand_tokens(tpl, &cur, cx.now);
+            // keep the original extension unless the pattern placed it itself
+            if !tpl.contains("{extension}") && !tpl.contains("{ext}") {
+                let ext = cur.extension().unwrap_or_default().to_string_lossy().to_string();
+                let has_it = new_name
+                    .to_lowercase()
+                    .ends_with(&format!(".{}", ext.to_lowercase()));
+                if !ext.is_empty() && !has_it {
+                    new_name = format!("{}.{}", new_name, ext);
+                }
+            }
+            if flag("clean_file_name") {
+                new_name = clean_file_name(&new_name);
+            }
+            if new_name.contains('/') || matches!(new_name.as_str(), "" | "." | "..") {
+                return fail("rename pattern produced an invalid filename");
+            }
+            if file_name.to_string_lossy() == new_name {
+                st.summary.push(format!("Already named {}", new_name));
+                return Ok(());
+            }
+            if dry_run {
+                st.did(format!("Rename to {}", new_name));
+                return Ok(());
+            }
+            let dest = cur.with_file_name(&new_name);
+            let target = if same_file(&cur, &dest) {
+                // only the letter case differs, on a case-insensitive volume
+                std::fs::rename(&cur, &dest).map(|_| dest).map_err(later)?
+            } else {
+                place_unique(&dest, |t| rename_excl(&cur, t)).map_err(later)?
+            };
+            st.did(format!(
+                "Renamed to {}",
+                target.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            st.has_undo = true;
+            st.cur = target;
+        }
+        "add_tag" | "remove_tag" | "set_color_label" => {
+            let before = read_tags(&cur);
+            let mut tags = before.clone();
+            let wanted: Vec<String> = param("tags")
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let same = |t: &str, name: &str| tag_name(t).to_lowercase() == name.to_lowercase();
+            let label = param("label");
+            match a.kind.as_str() {
+                "set_color_label" => {
+                    tags.retain(|t| {
+                        !(t.contains('\n')
+                            && LABEL_INDEX.iter().any(|(_, i)| t.ends_with(&format!("\n{}", i))))
+                    });
+                    if label != "clear" {
+                        tags.push(format!("{}\n{}", capitalize(label), color_index(label)));
+                    }
+                }
+                _ if wanted.is_empty() => return fail("At least one tag is required"),
+                "add_tag" => {
+                    for w in wanted {
+                        if !tags.iter().any(|t| same(t, &w)) {
+                            tags.push(w);
+                        }
+                    }
+                }
+                _ => tags.retain(|t| !wanted.iter().any(|w| same(t, w))),
+            }
+            if tags == before {
+                st.summary.push("Tags already set".into());
+                return Ok(());
+            }
+            if !dry_run {
+                write_tags(&cur, &tags).map_err(later)?;
+            }
+            if st.undo.tags_before.is_none() {
+                st.undo.tags_before = Some(before.join("\u{1}"));
+            }
+            st.has_undo = true;
+            st.did(match (a.kind.as_str(), label) {
+                ("set_color_label", "clear") => "Clear color label".into(),
+                ("set_color_label", _) => format!("Set color label to {}", label),
+                _ => format!(
+                    "Tags: {}",
+                    tags.iter().map(|t| tag_name(t)).collect::<Vec<_>>().join(", ")
+                ),
+            });
+        }
+        "run_script" => {
+            if dry_run {
+                st.did("Would run bash script (skipped in Dry Run)".into());
+                return Ok(());
+            }
+            // it may have had side effects even if it fails: never a candidate for retry
+            st.did = true;
+            run_script(param("script"), &cur).or_else(fail)?;
+            st.did("Ran script".into());
+        }
+        "run_shortcut" => {
+            let name = param("shortcut_name");
+            if name.is_empty() {
+                return fail("RunShortcut requires 'shortcut_name' param");
+            }
+            if dry_run {
+                st.did(format!("Would run shortcut {}", name));
+                return Ok(());
+            }
+            let mut cmd = Command::new("/usr/bin/shortcuts");
+            cmd.arg("run").arg(name);
+            if flag("pass_file") {
+                cmd.arg("--input-path").arg(&cur);
+            }
+            st.did = true;
+            checked(&mut cmd, 60).or_else(|e| fail(format!("Shortcut \u{201c}{}\u{201d}: {}", name, e)))?;
+            st.did(format!("Ran shortcut {}", name));
+        }
+        "compress" => {
+            let tpl = param("archive_name");
+            let mut base = if tpl.trim().is_empty() {
+                stem
+            } else {
+                expand_tokens(tpl, &cur, cx.now)
+            };
+            if !base.to_lowercase().ends_with(".zip") {
+                base.push_str(".zip");
+            }
+            if base.contains('/') {
+                return fail("Archive name cannot contain '/'");
+            }
+            if base.len() > 255 {
+                return fail("Archive name is too long (maximum 255 bytes including .zip).");
+            }
+            let dir = if param("destination").trim().is_empty() {
+                cur.parent().unwrap_or(Path::new(".")).to_path_buf()
+            } else {
+                expand_path(param("destination"), &cur, cx.now)
+            };
+            if dry_run {
+                let target = unique_dest(&dir.join(&base));
+                st.did(format!("Compress to {}", target.display()));
+                return Ok(());
+            }
+            ensure_dir(&dir).map_err(later)?;
+            let partial = dir.join(format!(".riverrun-{}.partial", new_id()));
+            let mut cmd = Command::new("/usr/bin/ditto");
+            cmd.args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+                .arg(&cur)
+                .arg(&partial);
+            let archive = checked(&mut cmd, 3600)
+                .and_then(|_| place_unique(&dir.join(&base), |t| rename_excl(&partial, t)))
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&partial);
+                    later(format!("Could not create ZIP archive, the source was kept: {}", e))
+                })?;
+            st.did(format!("Compressed to {}", archive.display()));
+            st.created(&archive);
+            if flag("delete_source") {
+                if let Err(e) = remove_any(&cur) {
+                    return fail(format!("Archived, but the source could not be deleted: {}", e));
+                }
+                st.did("Source deleted after compression".into());
+                st.irreversible = true; // the archive is now the only copy
+                st.cur = archive;
+            }
+        }
+        "uncompress" => {
+            if cur.extension().is_none_or(|e| !e.eq_ignore_ascii_case("zip")) {
+                return Err(Stop::Skip("only ZIP archives can be uncompressed".into()));
+            }
+            let out_dir = cur.with_file_name(format!(
+                "{}.riverrun-uncompress-{}",
+                stem,
+                format_ts(local(cx.now))
+            ));
+            if dry_run {
+                st.did(format!("Uncompress to {}", out_dir.display()));
+                return Ok(());
+            }
+            let out_dir = unique_dest(&out_dir);
+            let mut cmd = Command::new("/usr/bin/ditto");
+            cmd.args(["-x", "-k"]).arg(&cur).arg(&out_dir);
+            if let Err(e) = checked(&mut cmd, 3600) {
+                let _ = std::fs::remove_dir_all(&out_dir);
+                return fail(format!("Could not uncompress ZIP archive: {}", e));
+            }
+            // archives are built with --keepParent, so a single-file
+            // archive unpacks into one wrapper folder: flatten it
+            flatten_single_dir(&out_dir);
+            st.did(format!("Uncompressed to {}", out_dir.display()));
+            st.created(&out_dir);
+        }
+        "import_to_library" => {
+            let app = match param("library_type") {
+                "photos" => "Photos",
+                "music" | "" => "Music",
+                "tv" => "TV",
+                _ => return fail("Import to Library requires a 'library_type' parameter"),
+            };
+            if dry_run {
+                st.did(format!("Would import into {}", app));
+                return Ok(());
+            }
+            // escape backslashes then quotes for AppleScript
+            let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+            let file = esc(&cur.to_string_lossy());
+            let target = esc(param("target_playlist"));
+            let script = match (app, target.is_empty()) {
+                ("Photos", true) => format!("import POSIX file \"{file}\""),
+                ("Photos", false) => format!("import POSIX file \"{file}\" into album \"{target}\""),
+                (_, true) => format!("add POSIX file \"{file}\""),
+                (_, false) => format!("add POSIX file \"{file}\" to playlist \"{target}\""),
+            };
+            let mut cmd = Command::new("/usr/bin/osascript");
+            cmd.arg("-e").arg(format!("tell application \"{app}\" to {script}"));
+            st.did = true;
+            if let Err(e) = checked(&mut cmd, 120) {
+                return fail(if e.contains("-1743") || e.contains("Not authorized") {
+                    format!("macOS blocked Apple events to {app}. Allow Riverrun under System Settings \u{2192} Privacy & Security \u{2192} Automation, then retry.")
+                } else {
+                    format!("Import failed: {e}")
+                });
+            }
+            st.did(format!("Imported into {}", app));
+        }
+        "open_application" | "pass_file_to_application" => {
+            let app = param("application_path");
+            if app.trim().is_empty() {
+                return fail("Application cannot be empty");
+            }
+            if dry_run {
+                st.did(format!("Would open {}", app));
+                return Ok(());
+            }
+            let app_path = shellexpand(app);
+            if app_path.contains('/') && !Path::new(&app_path).exists() {
+                return fail(format!("Application not found at {}", app));
+            }
+            let mut cmd = Command::new("/usr/bin/open");
+            cmd.arg("-a").arg(&app_path);
+            if a.kind == "pass_file_to_application" || flag("pass_file") {
+                cmd.arg(&cur);
+            }
+            st.did = true;
+            checked(&mut cmd, 60).or_else(|e| fail(format!("Could not open {}: {}", app, e)))?;
+            st.did(format!("Opened {}", app));
+        }
+        other => return fail(format!("Unknown action \u{201c}{}\u{201d}", other)),
+    }
+    Ok(())
+}
+
+/// Run a command; on failure return what it said on stderr.
+fn checked(cmd: &mut Command, secs: u64) -> Result<(), String> {
+    let out = run_captured(cmd, secs)?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(if err.is_empty() {
+        format!("exited with {}", out.status)
+    } else {
+        err
+    })
+}
+
+fn run_script(script: &str, file: &Path) -> Result<(), String> {
+    // stderr goes to a file, not a pipe: something the script leaves running in the
+    // background would hold a pipe open and look like a hang
+    let log = std::env::temp_dir().join(format!("riverrun-script-{}-{}", std::process::id(), new_id()));
+    let stderr = std::fs::File::create(&log).map(Stdio::from).unwrap_or(Stdio::null());
+    // started at login there is no shell profile, so add the usual tool folders
+    let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args(["-c", script])
+        .env("RIVERRUN_FILE", file)
+        .env("PATH", format!("{}:/opt/homebrew/bin:/usr/local/bin", path))
+        .stdout(Stdio::null())
+        .stderr(stderr);
+    let out = run(&mut cmd, 60);
+    let said = std::fs::read(&log).unwrap_or_default();
+    let _ = std::fs::remove_file(&log);
+    let out = out.map_err(|e| format!("script {}", e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&said);
+    let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no error output");
+    Err(format!("script failed ({}): {}", out.status, last))
 }
 
 /// If `dir` holds exactly one subdirectory, move its contents up one level.
@@ -1493,141 +1710,99 @@ fn flatten_single_dir(dir: &Path) {
     let _ = std::fs::remove_dir(&inner);
 }
 
-/// Run a program with a wall-clock timeout (original: 60 s, poll + terminate).
-fn spawn_with_timeout(
-    prog: &str,
-    args: &[&str],
-    env_file: &Path,
-    timeout_secs: f64,
-) -> Result<(), String> {
-    let mut child = Command::new(prog)
-        .args(args)
-        .env("RIVERRUN_FILE", env_file)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            if status.success() {
-                return Ok(());
-            }
-            return Err(format!("script exited with status {}", status.code().unwrap_or(-1)));
-        }
-        if start.elapsed().as_secs_f64() >= timeout_secs {
-            let _ = child.kill();
-            return Err(format!(
-                "script timed out after {} s",
-                timeout_secs as u64
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-}
-
-const TERMINAL: &[&str] = &["move_to_folder", "move_to_trash", "delete", "compress", "rename"];
-
 /// Run rules over a set of candidate files. `manual` allows rules with auto_run = false.
 pub fn run_rules(
-    store_rules: &[Rule],
+    rules: &[Rule],
     folder_root: &Path,
     files: &[PathBuf],
-    batch_id: &str,
+    dry_run: bool,
+    manual: bool,
+) -> Vec<RunResult> {
+    let jobs = files
+        .iter()
+        .map(|f| Job { path: f.clone(), done: vec![] })
+        .collect();
+    run_jobs(rules, folder_root, jobs, dry_run, manual)
+}
+
+pub fn run_jobs(
+    rules: &[Rule],
+    folder_root: &Path,
+    jobs: Vec<Job>,
     dry_run: bool,
     manual: bool,
 ) -> Vec<RunResult> {
     let cx = Ctx { now: now_epoch() };
     let mut results = vec![];
-    let mut queue: Vec<PathBuf> = files.to_vec();
-    let mut seen_copies: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut idx = 0;
-    while idx < queue.len() {
-        let path = queue[idx].clone();
-        idx += 1;
+    let mut queue = VecDeque::from(jobs);
+    while let Some(Job { path, mut done }) = queue.pop_front() {
         let depth = depth_of(&path, folder_root);
-        let mut stopped = false;
-        for rule in store_rules {
-            if stopped {
-                break;
-            }
-            if !rule.enabled {
+        for rule in rules {
+            if !rule.enabled
+                || !(manual || rule.auto_run)
+                || depth > rule.max_depth() as usize
+                || done.contains(&rule.id)
+            {
                 continue;
             }
-            if !manual && !rule.auto_run {
-                continue;
-            }
-            if depth > rule.max_depth() as usize {
-                continue;
+            if !dry_run && !exists(&path) {
+                break; // moved or deleted by someone else meanwhile
             }
             let (matched, preview) = rule_matches(rule, &path, &cx);
             if !matched {
                 continue;
             }
-            if rule.actions.is_empty() {
-                results.push(RunResult {
-                    path: path.to_string_lossy().to_string(),
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    condition_preview: preview,
-                    action_summary: vec!["No actions configured for this rule.".into()],
-                    outcome: if dry_run {
-                        Outcome::WouldSkip
-                    } else {
-                        Outcome::Skipped("no actions".into())
-                    },
+            let applied = if rule.actions.is_empty() {
+                Applied {
+                    summary: vec!["No actions configured for this rule.".into()],
+                    outcome: Outcome::Skipped("no actions".into()),
                     undo: None,
-                    final_path: None,
+                    path: Some(path.clone()),
                     copies: vec![],
-                });
-                continue;
-            }
-            let (summary, outcome, undo, final_path, copies) =
-                apply_actions(rule, &path, dry_run, &cx);
-            for c in &copies {
-                if seen_copies.insert(c.clone()) {
-                    queue.push(PathBuf::from(c));
-                }
-            }
-            if !dry_run {
-                // Stop later rules if the last action was terminal and the path changed.
-                if let Some(fp) = &final_path {
-                    if fp != &path
-                        && rule
-                            .actions
-                            .last()
-                            .map(|a| TERMINAL.contains(&a.kind.as_str()))
-                            .unwrap_or(false)
-                    {
-                        stopped = true;
-                    }
-                } else {
-                    stopped = true; // file deleted
-                }
-            }
-            let outcome = if dry_run {
-                match outcome {
-                    Outcome::Applied => Outcome::WouldRun,
-                    Outcome::Skipped(_) => Outcome::WouldSkip,
-                    other => other,
+                    retry: false,
                 }
             } else {
-                outcome
+                apply_actions(rule, &path, dry_run, &cx)
+            };
+            if !applied.retry {
+                done.push(rule.id.clone());
+            }
+            // New files inside the folder go through the other rules too. They inherit
+            // `done`, so a rule never sees its own output and the queue always drains.
+            for made in &applied.copies {
+                let made = PathBuf::from(made);
+                if !made.starts_with(folder_root) {
+                    continue;
+                }
+                let files = if made.is_dir() { walk(&made, u32::MAX) } else { vec![made] };
+                queue.extend(files.into_iter().map(|path| Job { path, done: done.clone() }));
+            }
+            // Once the file has moved, later rules would be looking at a stale path. While
+            // a rule is waiting to retry, lower-priority ones must not grab the file.
+            let stop = !dry_run && (applied.retry || applied.path.as_ref() != Some(&path));
+            let outcome = match applied.outcome {
+                Outcome::Applied if dry_run => Outcome::WouldRun,
+                Outcome::Skipped(_) if dry_run => Outcome::WouldSkip,
+                other => other,
             };
             results.push(RunResult {
                 path: path.to_string_lossy().to_string(),
                 rule_id: rule.id.clone(),
                 rule_name: rule.name.clone(),
                 condition_preview: preview,
-                action_summary: summary,
+                action_summary: applied.summary,
                 outcome,
-                undo,
-                final_path: final_path.map(|p| p.to_string_lossy().to_string()),
-                copies,
+                undo: applied.undo,
+                final_path: applied.path.map(|p| p.to_string_lossy().to_string()),
+                copies: applied.copies,
+                retry: applied.retry,
+                done: done.clone(),
             });
+            if stop {
+                break;
+            }
         }
     }
-    let _ = batch_id;
     results
 }
 
@@ -1641,6 +1816,27 @@ pub fn validate_rule(rule: &Rule) -> Vec<String> {
     for c in rule.all_conditions() {
         if c.value.trim().is_empty() {
             issues.push("Condition value cannot be empty".into());
+            continue;
+        }
+        if !KINDS.contains(&c.kind.as_str()) {
+            issues.push(format!("Unknown condition \u{201c}{}\u{201d}", c.kind));
+        }
+        // a value that can't be parsed never matches, so say it here instead
+        for v in value_variants(&c.value) {
+            let ok = match (c.kind.as_str(), c.operator.as_str()) {
+                ("size_bytes", _) => parse_size(&v).is_some(),
+                (_, "before" | "after") => parse_ymd(&v).is_some(),
+                (_, "older_than" | "within_last") => cutoff_epoch(&v, now_epoch()).is_some(),
+                _ => true,
+            };
+            if !ok {
+                issues.push(format!(
+                    "{}: can't read \u{201c}{}\u{201d} ({})",
+                    kind_label(&c.kind),
+                    v,
+                    value_hint(&c.kind, &c.operator)
+                ));
+            }
         }
         if c.operator == "matches_regex" {
             if let Err(e) = regex::Regex::new(&c.value) {
@@ -1708,6 +1904,12 @@ pub fn validate_rule(rule: &Rule) -> Vec<String> {
                     issues.push("Import to Library requires a 'library_type' parameter".into());
                 }
             }
+            "run_script" => {
+                if p.get("script").map(|t| t.trim().is_empty()).unwrap_or(true) {
+                    issues.push("Script cannot be empty".into());
+                }
+            }
+            k if !ACTIONS.contains(&k) => issues.push(format!("Unknown action \u{201c}{}\u{201d}", k)),
             _ => {}
         }
     }
@@ -1717,7 +1919,8 @@ pub fn validate_rule(rule: &Rule) -> Vec<String> {
 // ---------- undo ----------
 
 pub fn undo_entry(entry: &mut HistoryEntry) -> Result<String, String> {
-    if entry.status != "applied" {
+    // "failed" counts too: the actions before the failing one did happen
+    if !matches!(entry.status.as_str(), "applied" | "failed") {
         return Err("This action is not currently applied.".into());
     }
     let Some(u) = &entry.undo else {
@@ -1727,40 +1930,49 @@ pub fn undo_entry(entry: &mut HistoryEntry) -> Result<String, String> {
     if let Some(restored) = &u.restored_path {
         let src = Path::new(&entry.result_path);
         let dest = Path::new(restored);
-        if src.exists() && !dest.exists() {
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        for p in [src, dest] {
+            if let Some(drive) = missing_drive(p) {
+                return Err(format!("Drive \u{201c}{}\u{201d} isn't connected.", drive));
             }
-            std::fs::rename(src, dest).map_err(|e| e.to_string())?;
-            msg = format!("Restored {}", restored);
-        } else if dest.exists() {
-            msg = format!("Already at {}", restored);
-        } else {
+        }
+        if !exists(src) {
             return Err("The file no longer exists at its expected location.".into());
         }
-    }
-    if let Some(copy) = &u.copy_created {
-        let cp = Path::new(copy);
-        if cp.is_dir() {
-            std::fs::remove_dir_all(cp).map_err(|e| e.to_string())?;
-        } else if cp.exists() {
-            std::fs::remove_file(cp).map_err(|e| e.to_string())?;
+        if src != dest {
+            if exists(dest) && !same_file(src, dest) {
+                return Err(format!("Another file is now at {}", restored));
+            }
+            if let Some(parent) = dest.parent() {
+                ensure_dir(parent)?;
+            }
+            if same_file(src, dest) {
+                std::fs::rename(src, dest) // letter case only
+            } else {
+                move_file(src, dest, false)
+            }
+            .map_err(|e| e.to_string())?;
+            msg = format!("Restored {}", restored);
         }
-        msg = format!("{}; removed {}", msg, copy);
-    }
-    if let Some(before) = &u.tags_before {
-        if let Some(p) = &u.restored_path {
+        if let Some(before) = &u.tags_before {
             let tags: Vec<String> = before
                 .split('\u{1}')
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
                 .collect();
-            write_tags(Path::new(p), &tags)?;
-            msg = format!("{}; tags restored", msg);
+            write_tags(dest, &tags)?;
+            msg = format!("{} \u{00b7} tags restored", msg);
+        }
+    }
+    // Trash, not delete: the user may have worked in a copy or extracted folder since
+    for made in u.created.iter().chain(&u.copy_created) {
+        let made = Path::new(made);
+        if exists(made) {
+            move_to_trash(made)?;
+            msg = format!("{} \u{00b7} {} moved to Trash", msg, made.display());
         }
     }
     entry.status = "undone".into();
-    Ok(msg)
+    Ok(msg.trim_start_matches(" \u{00b7} ").to_string())
 }
 
 // ---------- scope walk ----------
@@ -1797,6 +2009,35 @@ pub fn is_excluded(path: &Path) -> bool {
     name.starts_with('.') && !name.ends_with(".icloud")
 }
 
+/// Folders Finder presents as a single file. Pulling files out of one breaks it.
+const PACKAGES: &[&str] = &[
+    "app", "appex", "band", "bundle", "dsym", "fcpbundle", "framework", "imovielibrary",
+    "key", "kext", "lproj", "logicx", "musiclibrary", "numbers", "pages", "photoslibrary",
+    "pkg", "playground", "plugin", "rtfd", "scptd", "sparsebundle", "tvlibrary", "vst", "vst3",
+    "component", "workflow", "xcassets", "xcodeproj", "xcworkspace",
+];
+
+fn is_package(dir: &Path) -> bool {
+    dir.extension()
+        .is_some_and(|e| PACKAGES.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+}
+
+/// Would `walk(root)` descend to this path? Same rules, for a single path.
+pub fn in_scope(root: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    let mut at = root.to_path_buf();
+    let mut parts = rel.components().peekable();
+    while let Some(c) = parts.next() {
+        at.push(c);
+        if is_excluded(&at) || (parts.peek().is_some() && is_package(&at)) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A file still being written: no data blocks and a sibling ".part" file.
 pub fn is_busy(path: &Path) -> bool {
     let md = match std::fs::metadata(path) {
@@ -1824,6 +2065,23 @@ pub fn walk(root: &Path, max_depth: u32) -> Vec<PathBuf> {
     out
 }
 
+/// Everything `walk(root)` would list below one of its subfolders.
+pub fn walk_from(root: &Path, dir: &Path) -> Vec<PathBuf> {
+    if in_scope(root, dir) && !is_package(dir) {
+        walk(dir, u32::MAX)
+    } else {
+        vec![]
+    }
+}
+
+/// Network volumes don't report changes made by other machines.
+pub fn is_local_volume(path: &Path) -> bool {
+    let Some(c) = c_path(path) else { return true };
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statfs(c.as_ptr(), &mut fs) };
+    rc != 0 || fs.f_flags & libc::MNT_LOCAL as u32 != 0
+}
+
 fn walk_inner(dir: &Path, depth: u32, max_depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -1833,13 +2091,15 @@ fn walk_inner(dir: &Path, depth: u32, max_depth: u32, out: &mut Vec<PathBuf>) {
         if is_excluded(&p) || is_busy(&p) {
             continue;
         }
-        let is_symlink = e.file_type().map(|t| t.is_symlink()).unwrap_or(false);
-        if p.is_dir() {
-            // never follow symlinked folders: a cycle would scan forever
-            if !is_symlink && depth < max_depth {
+        let Ok(kind) = e.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if depth < max_depth && !is_package(&p) {
                 walk_inner(&p, depth + 1, max_depth, out);
             }
-        } else {
+        } else if !kind.is_symlink() || !p.is_dir() {
+            // never follow symlinked folders: a cycle would scan forever
             out.push(p);
         }
     }
@@ -1951,7 +2211,7 @@ mod tests {
             )],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", true, true);
+        let out = run_rules(&[rule], &dir, &files, true, true);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].outcome, Outcome::WouldRun);
         assert!(src.exists(), "dry run must not move the file");
@@ -1973,7 +2233,7 @@ mod tests {
             )],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", false, true);
+        let out = run_rules(&[rule], &dir, &files, false, true);
         assert_eq!(out[0].outcome, Outcome::Applied);
         let moved = dest.join("a.pdf");
         assert!(moved.exists());
@@ -2009,7 +2269,7 @@ mod tests {
             vec![act("rename", &[("pattern", "final {name}")])],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", false, true);
+        let out = run_rules(&[rule], &dir, &files, false, true);
         assert_eq!(out[0].outcome, Outcome::Applied);
         assert!(dir.join("final My Report v2.pdf").exists(), "extension kept");
     }
@@ -2070,7 +2330,7 @@ mod tests {
             )],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", false, true);
+        let out = run_rules(&[rule], &dir, &files, false, true);
         assert!(matches!(out[0].outcome, Outcome::Skipped(_)));
         assert_eq!(std::fs::read_to_string(dest.join("dup.txt")).unwrap(), "old");
     }
@@ -2091,7 +2351,7 @@ mod tests {
             )],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", false, true);
+        let out = run_rules(&[rule], &dir, &files, false, true);
         assert_eq!(out[0].outcome, Outcome::Applied, "{:?}", out[0].action_summary);
         let seen = std::fs::read_to_string(&out_file).unwrap();
         assert!(seen.trim().ends_with("hit.txt"), "script got {seen:?}");
@@ -2112,7 +2372,7 @@ mod tests {
             )],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", true, true);
+        let out = run_rules(&[rule], &dir, &files, true, true);
         assert_eq!(out[0].outcome, Outcome::WouldRun);
         assert!(!out_file.exists(), "dry run must not run scripts");
     }
@@ -2128,7 +2388,7 @@ mod tests {
             vec![act("compress", &[("archive_name", "{name}.zip")])],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", false, true);
+        let out = run_rules(&[rule], &dir, &files, false, true);
         assert_eq!(out[0].outcome, Outcome::Applied, "{:?}", out[0].action_summary);
         let zip = dir.join("report.zip");
         assert!(zip.exists(), "archive created next to the source");
@@ -2140,7 +2400,7 @@ mod tests {
             vec![act("uncompress", &[])],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[unzip_rule], &dir, &files, "b", false, true);
+        let out = run_rules(&[unzip_rule], &dir, &files, false, true);
         assert_eq!(out[0].outcome, Outcome::Applied, "{:?}", out[0].action_summary);
         let extracted = out[0]
             .copies
@@ -2164,7 +2424,7 @@ mod tests {
             ],
         );
         let files = walk(&dir, 0);
-        let out = run_rules(&[rule], &dir, &files, "b", false, true);
+        let out = run_rules(&[rule], &dir, &files, false, true);
         assert_eq!(out[0].outcome, Outcome::Applied);
         let tags = read_tags(&f);
         assert!(tags.iter().any(|t| t == "receipt"), "tags = {tags:?}");
@@ -2197,7 +2457,7 @@ mod tests {
 
     fn run_one(rule: Rule, dir: &Path, file: &Path) -> RunResult {
         let files = vec![file.to_path_buf()];
-        let mut out = run_rules(&[rule], dir, &files, "b", false, true);
+        let mut out = run_rules(&[rule], dir, &files, false, true);
         assert_eq!(out.len(), 1, "expected exactly one result");
         out.remove(0)
     }
@@ -2474,6 +2734,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "drives the real Music app"]
     fn action_import_and_open_report_real_errors() {
         let dir = scratch("matrix-ext");
         let src = dir.join("x.txt");
@@ -2586,6 +2847,252 @@ mod tests {
         );
     }
 
+    // ---------- regressions: data loss and silent misfires ----------
+
+    fn dest_act(kind: &str, dest: &Path, conflict: &str) -> Action {
+        act(kind, &[("destination", dest.to_str().unwrap()), ("conflict", conflict)])
+    }
+
+    #[test]
+    fn moving_or_copying_a_file_onto_itself_is_a_no_op() {
+        for kind in ["move_to_folder", "copy_to_folder"] {
+            for mode in ["replace", "rename", "skip"] {
+                let dir = scratch(&format!("self-{kind}-{mode}"));
+                let f = dir.join("a.txt");
+                mk(&f, "precious");
+                let rule = one_rule("r", cond("extension", "is", "txt"), vec![dest_act(kind, &dir, mode)]);
+                run_one(rule, &dir, &f);
+                assert_eq!(std::fs::read_to_string(&f).ok().as_deref(), Some("precious"), "{kind}/{mode}");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{kind}/{mode} must not duplicate");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_never_feeds_on_its_own_output() {
+        let dir = scratch("feedback");
+        let dest = dir.join("out");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        let mut rule = one_rule("copy", cond("extension", "is", "txt"), vec![dest_act("copy_to_folder", &dest, "rename")]);
+        rule.recursion_depth = u32::MAX;
+        let out = run_rules(&[rule], &dir, &[f], false, true);
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn negative_conditions_exclude_every_listed_value() {
+        let cx = Ctx { now: 0 };
+        let pdf = Path::new("/x/a.pdf");
+        assert!(!eval_condition(&cond("extension", "is_not", "pdf, docx"), pdf, &cx));
+        assert!(eval_condition(&cond("extension", "is_not", "zip, docx"), pdf, &cx));
+        let mut r = one_rule("r", cond("extension", "is_not", "pdf"), vec![]);
+        r.mandatory.push(cond("extension", "is_not", "docx"));
+        assert!(!rule_matches(&r, pdf, &cx).0, "two is-not rows must both hold");
+    }
+
+    #[test]
+    fn regex_quantifiers_survive_the_list_splitter() {
+        let cx = Ctx { now: 0 };
+        assert!(eval_condition(&cond("name", "matches_regex", r"^IMG_\d{1,4}$"), Path::new("/x/IMG_12"), &cx));
+    }
+
+    #[test]
+    fn renaming_to_the_current_name_leaves_the_file_alone() {
+        let dir = scratch("rename-self");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        run_one(one_rule("r", cond("extension", "is", "txt"), vec![act("rename", &[("pattern", "{name}")])]), &dir, &f);
+        assert!(f.exists(), "{:?}", std::fs::read_dir(&dir).unwrap().flatten().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn undo_never_turns_an_archive_into_the_deleted_source() {
+        let dir = scratch("zip-del");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        let r = run_one(one_rule("z", cond("extension", "is", "txt"), vec![act("compress", &[("delete_source", "1")])]), &dir, &f);
+        let mut h = hist(&r, &f);
+        let _ = undo_entry(&mut h);
+        assert!(dir.join("a.zip").exists(), "the archive is the only copy left");
+        assert!(!f.exists(), "a.txt would be a zip with the wrong name");
+    }
+
+    #[test]
+    fn walk_treats_bundles_as_opaque() {
+        let dir = scratch("bundle");
+        std::fs::create_dir_all(dir.join("Foo.app/Contents")).unwrap();
+        mk(&dir.join("Foo.app/Contents/icon.png"), "x");
+        assert!(walk(&dir, u32::MAX).is_empty(), "files inside an app are not loose files");
+    }
+
+    #[test]
+    fn a_failed_later_action_still_allows_undo_of_the_move() {
+        let dir = scratch("partial");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        let out = dir.join("out");
+        let r = run_one(
+            one_rule("p", cond("extension", "is", "txt"), vec![dest_act("move_to_folder", &out, "rename"), act("run_script", &[("script", "exit 3")])]),
+            &dir,
+            &f,
+        );
+        assert!(matches!(r.outcome, Outcome::Failed(_)));
+        let mut h = hist(&r, &f);
+        undo_entry(&mut h).unwrap();
+        assert!(f.exists());
+    }
+
+    #[test]
+    fn an_unplugged_drive_is_a_retryable_failure_that_changes_nothing() {
+        let dir = scratch("nodrive");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        let gone = Path::new("/Volumes/Riverrun No Such Drive/in");
+        let first = one_rule("to drive", cond("extension", "is", "txt"), vec![dest_act("move_to_folder", gone, "rename")]);
+        let second = one_rule("fallback", cond("extension", "is", "txt"), vec![dest_act("move_to_folder", &dir.join("out"), "rename")]);
+        let out = run_rules(&[first, second], &dir, &[f.clone()], false, true);
+        assert_eq!(out.len(), 1, "a lower-priority rule must not grab the waiting file");
+        assert!(out[0].retry && out[0].done.is_empty());
+        assert!(matches!(&out[0].outcome, Outcome::Failed(m) if m.contains("isn't connected")));
+        assert!(f.exists());
+    }
+
+    #[test]
+    #[ignore = "set RIVERRUN_OTHER_VOLUME to a writable folder on another volume"]
+    fn moves_and_undo_work_across_volumes() {
+        let other = PathBuf::from(std::env::var("RIVERRUN_OTHER_VOLUME").unwrap()).join("rr-test");
+        let _ = std::fs::remove_dir_all(&other);
+        for mode in ["rename", "replace"] {
+            let dir = scratch(&format!("xvol-{mode}"));
+            let f = dir.join("a.txt");
+            mk(&f, mode);
+            write_tags(&f, &["keep".into()]).unwrap();
+            let before = mtime_ns(&std::fs::metadata(&f).unwrap());
+            let r = run_one(one_rule("x", cond("extension", "is", "txt"), vec![dest_act("move_to_folder", &other, mode)]), &dir, &f);
+            assert_eq!(r.outcome, Outcome::Applied, "{:?}", r.action_summary);
+            assert!(!f.exists());
+            assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1, "no partial files");
+            assert_eq!(read_tags(&other.join("a.txt")), vec!["keep".to_string()]);
+            let mut h = hist(&r, &f);
+            undo_entry(&mut h).unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), mode);
+            assert!((mtime_ns(&std::fs::metadata(&f).unwrap()) - before).abs() < 1_000_000);
+            mk(&other.join("a.txt"), "already there"); // the next round replaces it
+        }
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn a_retry_skips_rules_that_already_ran() {
+        let dir = scratch("retrydone");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        let copy = one_rule("copy", cond("extension", "is", "txt"), vec![dest_act("copy_to_folder", &dir.join("bak"), "rename")]);
+        let jobs = vec![Job { path: f, done: vec![copy.id.clone()] }];
+        assert!(run_jobs(&[copy], &dir, jobs, false, true).is_empty());
+    }
+
+    #[test]
+    fn undo_refuses_to_claim_success_when_the_old_spot_is_taken() {
+        let dir = scratch("undo-taken");
+        let f = dir.join("a.txt");
+        mk(&f, "old");
+        let r = run_one(one_rule("m", cond("extension", "is", "txt"), vec![dest_act("move_to_folder", &dir.join("out"), "rename")]), &dir, &f);
+        mk(&f, "a new download with the same name");
+        let mut h = hist(&r, &f);
+        assert!(undo_entry(&mut h).is_err());
+        assert!(dir.join("out/a.txt").exists());
+    }
+
+    #[test]
+    fn replace_swaps_the_file_and_keeps_the_new_contents() {
+        let dir = scratch("replace");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        mk(&out.join("a.txt"), "old");
+        for kind in ["copy_to_folder", "move_to_folder"] {
+            let f = dir.join("a.txt");
+            mk(&f, kind);
+            run_one(one_rule("r", cond("extension", "is", "txt"), vec![dest_act(kind, &out, "replace")]), &dir, &f);
+            assert_eq!(std::fs::read_to_string(out.join("a.txt")).unwrap(), kind);
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "no leftovers");
+        }
+    }
+
+    #[test]
+    fn open_files_are_detected_until_the_writer_closes() {
+        let dir = scratch("busy");
+        let f = dir.join("na\u{202f}me.txt"); // macOS screenshots have this space in their names
+        let writer = std::fs::File::create(&f).unwrap();
+        let m = std::fs::metadata(&f).unwrap();
+        let id = (m.dev(), m.ino());
+        assert!(open_for_writing(&[f.clone()]).contains(&id));
+        drop(writer);
+        let _reader = std::fs::File::open(&f).unwrap();
+        assert!(!open_for_writing(&[f]).contains(&id), "a reader doesn't count");
+    }
+
+    #[test]
+    fn contents_reads_office_documents() {
+        let dir = scratch("office");
+        let txt = dir.join("t.txt");
+        mk(&txt, "quarterly invoice for zebra");
+        let docx = dir.join("t.docx");
+        let made = Command::new("/usr/bin/textutil").args(["-convert", "docx"]).arg(&txt).arg("-output").arg(&docx).status();
+        assert!(made.unwrap().success());
+        let cx = Ctx { now: 0 };
+        assert!(eval_condition(&cond("contents", "contains", "zebra"), &docx, &cx));
+        assert!(!eval_condition(&cond("contents", "contains", "giraffe"), &docx, &cx));
+    }
+
+    #[test]
+    fn download_source_is_read_from_the_file_itself() {
+        let dir = scratch("wherefrom");
+        let f = dir.join("a.zip");
+        mk(&f, "x");
+        let url = "https://example.com/a,b.zip".to_string();
+        let plist = plist_convert(&plist_array(&[url]), "binary1").unwrap();
+        let (p, n) = (c_path(&f).unwrap(), std::ffi::CString::new(XATTR_WHERE_FROM).unwrap());
+        assert_eq!(unsafe { libc::setxattr(p.as_ptr(), n.as_ptr(), plist.as_ptr().cast(), plist.len(), 0, 0) }, 0);
+        assert!(eval_condition(&cond("downloaded_from", "contains", "example.com"), &f, &Ctx { now: 0 }));
+    }
+
+    #[test]
+    fn added_date_is_about_the_folder_not_the_file() {
+        let dir = scratch("added");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        let touched = Command::new("/usr/bin/touch").args(["-t", "202001010000"]).arg(&f).status();
+        assert!(touched.unwrap().success());
+        let m = std::fs::metadata(&f).unwrap();
+        let hour_ago = (now_epoch() - 3600) * 1_000_000_000;
+        assert!(mtime_ns(&m) < hour_ago);
+        assert!(arrived_ns(&f, &m) > hour_ago, "an old file that just arrived is news");
+    }
+
+    #[test]
+    fn validator_flags_values_that_could_never_match() {
+        for (kind, op, bad, good) in [
+            ("date_modified", "older_than", "a month", "30 days"),
+            ("created_at", "before", "01/02/2024", "2024-02-01"),
+            ("size_bytes", "greater_than", "big", "10 MB"),
+        ] {
+            assert!(!validate_rule(&one_rule("r", cond(kind, op, bad), vec![])).is_empty(), "{bad}");
+            assert!(validate_rule(&one_rule("r", cond(kind, op, good), vec![])).is_empty(), "{good}");
+        }
+    }
+
+    #[test]
+    fn finder_tag_suffix_is_ignored_when_matching() {
+        let dir = scratch("tagsuffix");
+        let f = dir.join("a.txt");
+        mk(&f, "x");
+        write_tags(&f, &["Red\n6".into()]).unwrap();
+        assert!(eval_condition(&cond("tags", "is", "red"), &f, &Ctx { now: 0 }));
+    }
+
     #[test]
     fn walk_skips_dotfiles_partials_and_respects_depth() {
         let dir = scratch("walk");
@@ -2634,10 +3141,16 @@ mod tests {
     #[test]
     fn tokens() {
         let p = Path::new("/tmp/report.pdf");
-        let s = expand_tokens("{name}-{current_date}.{extension}", p, 0);
-        assert_eq!(s, "report-1970-01-01.pdf");
-        let s2 = expand_tokens("{name}-{timestamp}.zip", p, 0);
-        assert_eq!(s2, "report-1970-01-01_00-00-00.zip");
+        let now = 1_700_000_000;
+        let stamp = std::process::Command::new("/bin/date")
+            .args(["-r", &now.to_string(), "+%Y-%m-%d_%H-%M-%S"])
+            .output()
+            .unwrap();
+        let stamp = String::from_utf8(stamp.stdout).unwrap().trim().to_string();
+        let s = expand_tokens("{name}-{current_date}.{extension}", p, now);
+        assert_eq!(s, format!("report-{}.pdf", &stamp[..10]));
+        let s2 = expand_tokens("{name}-{timestamp}.zip", p, now);
+        assert_eq!(s2, format!("report-{stamp}.zip"), "tokens use local time");
     }
 }
 
