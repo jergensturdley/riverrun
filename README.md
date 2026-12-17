@@ -10,6 +10,7 @@ Watch folders, sort files as they land, and undo anything.
 [![CI](https://github.com/jergensturdley/riverrun/actions/workflows/ci.yml/badge.svg)](https://github.com/jergensturdley/riverrun/actions/workflows/ci.yml)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-0F6A53?style=flat)
 ![Rust](https://img.shields.io/badge/Rust-2021-0F6A53?style=flat)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0F6A53?style=flat)](LICENSE)
 
 </div>
 
@@ -180,3 +181,10 @@ tools/
   make_icon.py  SDF renderer for app icon and menu bar template glyphs
 MECHANICS.md    Detailed specification of storage, matching, lifecycle, and guarantees
 ```
+
+---
+
+## License
+
+[MIT](LICENSE)
+

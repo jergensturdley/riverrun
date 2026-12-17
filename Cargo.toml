@@ -3,6 +3,7 @@ name = "riverrun"
 version = "1.3.0"
 edition = "2021"
 description = "Automatic folder rules for macOS — watch folders, run rules as files land, and undo anything."
+license = "MIT"
 readme = "README.md"
 repository = "https://github.com/jergensturdley/riverrun"
 keywords = ["macos", "automation", "fsevents", "files", "menu-bar"]
