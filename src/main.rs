@@ -228,7 +228,7 @@ fn claim_instance() -> Option<(std::fs::File, Option<std::os::unix::net::UnixLis
 fn print_help() {
     println!(
         concat!(
-            "Riverrun {} — automatic folder rules for macOS\n\n",
+            "Riverrun {} (automatic folder rules for macOS)\n\n",
             "USAGE:\n",
             "  riverrun [OPTIONS]\n\n",
             "OPTIONS:\n",
