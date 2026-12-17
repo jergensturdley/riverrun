@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::os::unix::fs::MetadataExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -64,6 +64,10 @@ pub struct Core {
     pub show_window: AtomicBool,
     /// a manual run is in progress
     pub busy: AtomicBool,
+    /// files queued for another try (drive away, disk full)
+    pub waiting: AtomicUsize,
+    /// automatic rules that failed for good since the user last looked at the history
+    pub failures: AtomicUsize,
     quitting: AtomicBool,
     /// false when store.json exists but couldn't be read: never overwrite it then
     pub writable: bool,
@@ -84,6 +88,8 @@ impl Core {
             ctx: OnceLock::new(),
             show_window: AtomicBool::new(false),
             busy: AtomicBool::new(false),
+            waiting: AtomicUsize::new(0),
+            failures: AtomicUsize::new(0),
             quitting: AtomicBool::new(false),
             writable,
             saved: Mutex::new(0),
@@ -100,6 +106,11 @@ impl Core {
         if let Some(ctx) = self.ctx.get() {
             ctx.request_repaint();
         }
+    }
+
+    pub fn ask_for_window(&self) {
+        self.show_window.store(true, Ordering::SeqCst);
+        self.repaint();
     }
 
     pub fn toast(&self, text: impl Into<String>, bad: bool) {
@@ -192,6 +203,7 @@ fn record(core: &Core, results: &[RunResult], batch: &str, quiet: &HashSet<Strin
             Outcome::Skipped(m) if m == engine::ALREADY => continue,
             Outcome::Failed(m) => {
                 tally.failed += 1;
+                tally.lost += usize::from(!r.retry);
                 tally.last_error = format!("{}: {}", r.rule_name, m);
                 if r.retry && quiet.contains(&r.path) {
                     continue;
@@ -235,6 +247,8 @@ struct Tally {
     applied: usize,
     skipped: usize,
     failed: usize,
+    /// failed, and nothing will try again
+    lost: usize,
     last_error: String,
 }
 
@@ -243,6 +257,7 @@ impl Tally {
         self.applied += t.applied;
         self.skipped += t.skipped;
         self.failed += t.failed;
+        self.lost += t.lost;
         if !t.last_error.is_empty() {
             self.last_error = t.last_error;
         }
@@ -536,9 +551,29 @@ impl Watcher {
             self.sweep();
             self.next_sweep = Instant::now() + SWEEP;
         }
+        self.end_timed_pause();
         let due = self.process_due();
+        let waiting = self.pending.values().filter(|p| p.reported).count();
+        if self.core.waiting.swap(waiting, Ordering::SeqCst) != waiting {
+            self.core.repaint();
+        }
         self.save_state();
         due.min(self.next_check).min(self.next_sweep)
+    }
+
+    /// The heartbeat brings us here at least once a minute.
+    fn end_timed_pause(&self) {
+        {
+            let s = &mut self.core.store.lk().settings;
+            if !s.watching_paused || s.paused_until == 0 || now_secs() < s.paused_until {
+                return;
+            }
+            s.resume();
+        }
+        if let Err(e) = self.core.save() {
+            self.core.toast(format!("Could not save: {}", e), true);
+        }
+        self.core.repaint();
     }
 
     /// Queue a file if it is new or changed. `force` skips that test.
@@ -877,6 +912,7 @@ impl Watcher {
                 self.save_state();
             }
         }
+        core.failures.fetch_add(tally.lost, Ordering::SeqCst);
         if tally.applied + tally.skipped + tally.failed > 0 {
             let waiting = self.pending.values().filter(|p| p.reported).count();
             let mut text = tally.text();
@@ -996,6 +1032,7 @@ mod tests {
                 rule("pdfs", "extension", "is", "pdf", "move_to_folder", &[("destination", dest)]),
                 rule("log", "extension", "is", "log", "run_script", &[("script", "echo x >> \"$RIVERRUN_FILE\"")]),
                 rule("old", "date_modified", "older_than", "1 day", "add_tag", &[("tags", "stale")]),
+                rule("broken", "extension", "is", "bad", "run_script", &[("script", "exit 3")]),
             ],
             ..Default::default()
         };
@@ -1035,6 +1072,20 @@ mod tests {
         assert!(inbox.join("slow.pdf").exists(), "moved while still open for writing");
         drop(slow);
         wait("slow.pdf moved", &|| out.join("slow.pdf").exists());
+
+        // a failure nobody saw is counted for the menu bar
+        std::fs::write(inbox.join("x.bad"), "").unwrap();
+        wait("failure counted", &|| core.failures.load(Ordering::SeqCst) == 1);
+
+        // a timed pause holds files back, then ends by itself
+        core.store.lk().settings.pause(now_secs() + 3);
+        std::fs::write(inbox.join("later.pdf"), "x").unwrap();
+        pause();
+        assert!(inbox.join("later.pdf").exists(), "handled during a pause");
+        std::thread::sleep(Duration::from_secs(2));
+        core.send(Msg::Reconcile); // stands in for the heartbeat
+        wait("later.pdf moved", &|| out.join("later.pdf").exists());
+        assert!(!core.store.lk().settings.watching_paused);
         core.shutdown();
         drop(core);
 

@@ -72,6 +72,28 @@ pub fn local(epoch: i64) -> i64 {
     epoch + utc_offset(epoch)
 }
 
+/// Seconds since the epoch at which the next local day starts.
+pub fn tomorrow(now: u64) -> u64 {
+    now + 86_400 - local(now as i64).rem_euclid(86_400) as u64
+}
+
+/// "14:02" for today, otherwise "Yesterday 14:02", "Tomorrow 00:00" or "2026-03-09 14:02".
+pub fn friendly_time(epoch: u64, now: u64) -> String {
+    let (t, n) = (local(epoch as i64), local(now as i64));
+    let clock = format!("{:02}:{:02}", t.rem_euclid(86_400) / 3600, t.rem_euclid(3600) / 60);
+    match t.div_euclid(86_400) - n.div_euclid(86_400) {
+        0 => clock,
+        -1 => format!("Yesterday {}", clock),
+        1 => format!("Tomorrow {}", clock),
+        _ => format!("{} {}", format_ts(t).split('_').next().unwrap_or(""), clock),
+    }
+}
+
+/// Last part of a path.
+pub fn file_name(p: &str) -> String {
+    p.rsplit('/').find(|x| !x.is_empty()).unwrap_or(p).to_string()
+}
+
 pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     // Howard Hinnant's days_from_civil
     let y = if m <= 2 { y - 1 } else { y };

@@ -35,6 +35,10 @@ set_plist() {
 set_plist CFBundleIconFile Riverrun
 set_plist CFBundleShortVersionString "$VERSION"
 set_plist CFBundleVersion "$VERSION"
+# A menu bar app. Its Dock icon is switched on at run time, while the window is open. Without
+# this, tools that quit apps after their last window closes also quit Riverrun.
+/usr/libexec/PlistBuddy -c "Delete :LSUIElement" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$PLIST"
 
 # 3. sign the bundle as a whole, so macOS ties permissions to the app and its Info.plist
 codesign --force --sign "${RIVERRUN_SIGN_ID:--}" "$MACOS/Riverrun.bak" 2>/dev/null || true

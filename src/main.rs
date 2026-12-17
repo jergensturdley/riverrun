@@ -2,13 +2,14 @@
 
 mod engine;
 mod model;
+mod tray;
 mod ui;
 mod watcher;
+mod widgets;
 
 use engine::shellexpand;
 use model::*;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use ui::App;
 use watcher::Core;
 
@@ -111,7 +112,7 @@ fn check_rules() {
         }
     }
     if store.settings.watching_paused {
-        println!("watching PAUSED — rules only run with Run Now");
+        println!("watching PAUSED — rules only run with Run now");
     }
     if let Some(exe) = login_item_exe() {
         let expected = installed_exe();
@@ -211,8 +212,6 @@ fn main() {
         }
     }
 
-    // macOS status-bar item with a dropdown menu, like the original's quick panel.
-    // Skipped for --screenshot runs: NSStatusBar setup can stall headless launches.
     let instance = if screenshot.is_none() {
         match claim_instance() {
             Some(i) => Some(i),
@@ -221,7 +220,6 @@ fn main() {
     } else {
         None
     };
-    let menu_ids = if screenshot.is_none() { build_tray() } else { None };
 
     let (mut store, store_warning, writable) = load_store();
     if screenshot.is_some() && store.folders.is_empty() {
@@ -242,6 +240,8 @@ fn main() {
 
     let (core, rx) = Core::new(store, store_warning.unwrap_or_default(), writable);
     if screenshot.is_none() {
+        // not for --screenshot: NSStatusBar setup can stall headless launches
+        tray::install(&core);
         watcher::start(core.clone(), rx);
     }
     if let Some((lock, listener)) = instance {
@@ -250,8 +250,7 @@ fn main() {
             let core = core.clone();
             std::thread::spawn(move || {
                 for _ in listener.incoming().flatten() {
-                    core.show_window.store(true, Ordering::SeqCst);
-                    core.repaint();
+                    core.ask_for_window();
                 }
             });
         }
@@ -261,8 +260,10 @@ fn main() {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([980.0, 620.0])
-            .with_decorations(false)
-            .with_position([0.0, 0.0]),
+            // the real title bar, see-through, with our content running underneath it
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
         // egui antialiases shapes itself; MSAA only cost ~100 MB of framebuffer
         ..Default::default()
     };
@@ -282,34 +283,17 @@ fn main() {
         }
     });
     let core_for_app = core.clone();
-    let app_menu_ids = menu_ids.clone();
     let start_hidden = background;
     eframe::run_native(
         "Riverrun",
         opts,
         Box::new(move |cc| {
-            // macOS system font (SF Pro)
-            if let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNS.ttf") {
-                let mut fonts = eframe::egui::FontDefinitions::default();
-                fonts.font_data.insert(
-                    "sf_pro".into(),
-                    eframe::egui::FontData::from_owned(bytes).into(),
-                );
-                for family in [eframe::egui::FontFamily::Proportional] {
-                    fonts
-                        .families
-                        .entry(family)
-                        .or_default()
-                        .insert(0, "sf_pro".into());
-                }
-                cc.egui_ctx.set_fonts(fonts);
-            }
+            widgets::setup(&cc.egui_ctx);
             let _ = core_for_app.ctx.set(cc.egui_ctx.clone());
             // native scale only: let macOS decide (1x on standard displays, 2x on Retina)
             Ok(Box::new(App::with_core_and_capture(
                 core_for_app,
                 capture,
-                app_menu_ids,
                 start_hidden,
             )))
         }),
@@ -317,102 +301,27 @@ fn main() {
     .expect("failed to start");
 }
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuItem};
-use tray_icon::TrayIconBuilder;
-
-/// Status-bar glyph: a page with a wave slit, as a macOS template image
-/// (black + alpha, so the system tints it for light and dark menu bars).
-/// Drawn at 44px and let the tray clamp it to 22pt: that is 1x per Retina
-/// device pixel, so the glyph stays sharp instead of being upscaled.
-fn tray_icon_rgba() -> Option<tray_icon::Icon> {
-    const S: usize = 44;
-    const SCALE: f32 = 2.0; // design space is 22 units
-    const SS: usize = 2;
-    let mut rgba = vec![0u8; S * S * 4];
-
-    let page = |x: f32, y: f32| -> bool {
-        let (x0, y0, x1, y1, r, f) = (4.5, 2.0, 17.5, 20.0, 2.6f32, 4.8f32);
-        if x < x0 || x > x1 || y < y0 || y > y1 {
-            return false;
-        }
-        if x > x1 - f && y < y0 + f && (x - (x1 - f)) > (y - y0) {
-            return false;
-        }
-        let cx = x.min(x1 - r).max(x0 + r);
-        let cy = y.min(y1 - r).max(y0 + r);
-        if (x < x0 + r || x > x1 - r) && (y < y0 + r || y > y1 - r) {
-            return (x - cx).powi(2) + (y - cy).powi(2) <= r * r;
-        }
-        true
-    };
-
-    // water line: one smooth crest across the page
-    let wave_y = |x: f32| -> f32 {
-        13.9 + ((x - 4.5) / 13.0 * std::f32::consts::TAU).sin() * 1.7
-    };
-
-    for py in 0..S {
-        for px in 0..S {
-            let mut hits = 0u32;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let x = (px as f32 + (sx as f32 + 0.5) / SS as f32) / SCALE;
-                    let y = (py as f32 + (sy as f32 + 0.5) / SS as f32) / SCALE;
-                    // one silhouette: the page's bottom edge *is* the waterline
-                    if page(x, y) && y <= wave_y(x) {
-                        hits += 1;
-                    }
-                }
-            }
-            if hits > 0 {
-                let i = (py * S + px) * 4;
-                rgba[i] = 0;
-                rgba[i + 1] = 0;
-                rgba[i + 2] = 0;
-                rgba[i + 3] = (hits * 255 / (SS * SS) as u32) as u8;
-            }
-        }
+/// Opening the app again from Finder, Spotlight or the Dock doesn't start a second copy: macOS
+/// sends the running one a "reopen" event, which winit ignores. Bring up the window for it.
+#[cfg(target_os = "macos")]
+pub fn on_reopen(core: std::sync::Arc<Core>) {
+    use std::ffi::c_void;
+    type Handler = extern "C" fn(*const c_void, *mut c_void, *const c_void) -> i16;
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        fn AEInstallEventHandler(class: u32, id: u32, f: Handler, data: *const c_void, system: u8) -> i16;
     }
-    tray_icon::Icon::from_rgba(rgba, S as u32, S as u32).ok()
+    extern "C" fn reopen(_event: *const c_void, _reply: *mut c_void, core: *const c_void) -> i16 {
+        // the handler stays for the life of the process, and so does its Arc
+        unsafe { &*(core as *const Core) }.ask_for_window();
+        0
+    }
+    let data = std::sync::Arc::into_raw(core) as *const c_void;
+    unsafe { AEInstallEventHandler(u32::from_be_bytes(*b"aevt"), u32::from_be_bytes(*b"rapp"), reopen, data, 0) };
 }
 
-fn build_tray() -> Option<ui::MenuIds> {
-    let item_pause = CheckMenuItem::new("Pause watching", true, false, None);
-    let item_run = MenuItem::new("Run Now", true, None);
-    let item_show = MenuItem::new("Show Riverrun", true, None);
-    let item_settings = MenuItem::new("Settings", true, None);
-    let sep = tray_icon::menu::PredefinedMenuItem::separator();
-    let item_quit = MenuItem::new("Quit Riverrun", true, None);
-    let menu = Menu::with_items(&[
-        &item_show,
-        &sep,
-        &item_pause,
-        &item_run,
-        &item_settings,
-        &item_quit,
-    ])
-    .ok()?;
-    let ids = ui::MenuIds {
-        pause: item_pause.id().clone(),
-        run: item_run.id().clone(),
-        show: item_show.id().clone(),
-        settings: item_settings.id().clone(),
-        quit: item_quit.id().clone(),
-        pause_item: item_pause,
-    };
-    let mut builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("Riverrun - folder rules");
-    if let Some(icon) = tray_icon_rgba() {
-        builder = builder.with_icon_templated(icon);
-    }
-    match builder.build() {
-        // leak so the status-bar item lives for the whole app lifetime
-        Ok(tray) => std::mem::forget(tray),
-        Err(e) => eprintln!("status-bar item unavailable: {}", e),
-    }
-    Some(ids)
-}
+#[cfg(not(target_os = "macos"))]
+pub fn on_reopen(_core: std::sync::Arc<Core>) {}
 
 /// NSApp.setActivationPolicy: .regular (0) shows the Dock icon, .accessory (1)
 /// hides it — same mapping as the original's applyDockIconPreference

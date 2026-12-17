@@ -42,7 +42,8 @@ to a temporary file that is renamed into place, so a crash never leaves half a s
   downloaded folder.
 - `enabled` and `auto_run` are independent: a disabled rule never runs; an `auto_run=false`
   rule only runs from **Run now**.
-- Rules run in list order, which is priority order; drag the grip to reorder.
+- Rules run in list order, which is priority order; drag a rule, or use Move up and
+  Move down in its menu.
 - A rule with no conditions matches every file. A rule with no actions matches but reports
   "no actions configured".
 
@@ -148,12 +149,36 @@ Numeric: `greater_than`, `less_than`. Date: `before`, `after`, `older_than`, `wi
   missing, or when the entry is already undone. A restored file is not processed again until
   it changes.
 
+## Menu bar
+
+`src/tray.rs`. The menu is built at the moment it is opened, so it is always current and costs
+nothing in between.
+
+- The icon has three looks: watching, paused, and a badge when a folder can't be watched or an
+  automatic run failed. Opening the History tab clears the failures. The tooltip says why.
+- The menu lists the status, problems (a click goes to the folder or the failure), the latest
+  five files with Show in Finder and Undo, Pause, Run rules now, Show folder in Finder, Open,
+  Settings and Quit.
+- A pause lasts an hour, until tomorrow, or until it is resumed. `settings.paused_until` holds
+  the end (0 = open-ended) and survives a restart; watching resumes within a minute of it.
+
+## Window
+
+- Closing the window (or Cmd-W) hides it; watching goes on. Only Quit ends the app.
+- The close event is removed in `raw_input_hook`. While the window is hidden, eframe keeps
+  unused input for later, so a close left in there could end the app at the next wake-up.
+- The bundle has `LSUIElement` set, and the Dock icon is switched on while the window is open.
+  Both matter: utilities that quit apps after their last window closes (Vorssaint was seen
+  doing it) quit Riverrun when either the flag is missing or it is started outside a bundle.
+- Opening the app again from Finder or Spotlight sends a reopen event, handled in `on_reopen`.
+- Colours follow the system's light or dark mode. `src/widgets.rs` holds both palettes, and a
+  test keeps text at a contrast of 4.5:1 or better.
+
 ## Settings
 
-Automatic watching toggle, "Open Riverrun automatically when you log in", "Keep Riverrun
-visible in the Dock while it runs" (LSUIElement flipped at runtime), watcher notifications
-(`osascript display notification`), history retention in days, and the settle interval.
-Pausing shows "Rules only run when you choose Run now".
+Watch folders automatically, settle time, notifications (`osascript display notification`),
+how long history is kept, dry run limit, open at login, show in the Dock (while the window is
+open), and saved tags.
 
 The login item always starts the installed app, restarts it after a crash (not after Quit),
 and is corrected by the installed app if it points at another binary.
@@ -165,17 +190,18 @@ and is corrected by the installed app if it points at another binary.
   fastest answer to "why did nothing happen": missing folder or drive, zero matches, a rule
   that cannot match, or a login item that starts the wrong binary.
 - `riverrun --screenshot <path>` renders one frame to PNG;
-  `RIVERRUN_SHOT_VIEW=editor|settings|preview` picks the view. Screenshot runs never write
-  the store.
-- A watched folder that can't be read gets a red dot and the reason in the sidebar.
+  `RIVERRUN_SHOT_VIEW=editor|settings|preview|history|empty` picks the view and
+  `RIVERRUN_SHOT_THEME=light|dark` the colours. Screenshot runs never write the store.
+- A watched folder that can't be read gets a warning sign and the reason in the sidebar.
 
 ## Art and packaging
 
-- Icon art is rendered by `tools/make_icon.py` (pure Python, 3× supersampled superellipse +
-  page + wave, no image library). It writes `assets/icon-1024.png`, the iconset behind
-  `assets/Riverrun.icns`, and the raw RGBA the binary embeds for the in-app mark.
+- `tools/make_icon.py` (Python with numpy, plus `iconutil`) draws all the art: a folder with a
+  river running out of it. It writes `assets/icon-1024.png`, the iconset and
+  `assets/Riverrun.icns`, the raw RGBA for the mark inside the app, and the three menu bar
+  glyphs (`assets/tray-*.a8`, 44x44 alpha, drawn by macOS as template images).
 - `tools/install.sh` puts the build and the icon into `/Applications/Riverrun.app`, keeps the
-  previous binary as `Riverrun.bak`, signs the bundle (`RIVERRUN_SIGN_ID`, ad hoc by default)
+  previous binary as `Riverrun.bak`, marks it as a menu bar app, signs the bundle (`RIVERRUN_SIGN_ID`, ad hoc by default)
   and re-registers it with Launch Services.
 
 ## Tests

@@ -1,236 +1,23 @@
-// The whole UI. One window: folders sidebar, rules list, tabs, editor, settings.
+// The window: folders on the left; rules, dry runs and history of one folder on the right.
+// The rule editor and the settings take over the right side.
 
 use crate::engine;
-use crate::engine::shellexpand;
+use crate::engine::{file_name, friendly_time, shellexpand};
 use crate::model::*;
+use crate::watcher::{Core, LockExt, UiMsg};
+use crate::widgets::*;
 use eframe::egui;
-use egui::{Align2, Color32, FontId, RichText, Stroke, StrokeKind};
-use std::collections::HashSet;
+use egui::text::LayoutJob;
+use egui::{Align, Align2, Color32, FontId, Layout, Rect, Sense, Stroke};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::watcher::{Core, LockExt, UiMsg};
-
-// ---------- palette ----------
-
-pub const ACCENT: Color32 = Color32::from_rgb(10, 132, 255);
-pub const ACCENT_DIM: Color32 = Color32::from_rgb(32, 84, 148);
-pub const ACCENT_TEXT: Color32 = Color32::from_rgb(120, 180, 255);
-const BG_APP: Color32 = Color32::from_rgb(15, 16, 20);
-const BG_SIDEBAR: Color32 = Color32::from_rgb(19, 20, 25);
-const BG_CARD: Color32 = Color32::from_rgb(27, 28, 35);
-const BG_CARD_HI: Color32 = Color32::from_rgb(35, 37, 45);
-const BG_SUNKEN: Color32 = Color32::from_rgb(20, 21, 27);
-const BG_SELECTED: Color32 = Color32::from_rgb(22, 38, 62);
-const BORDER: Color32 = Color32::from_rgb(41, 43, 53);
-const BORDER_SOFT: Color32 = Color32::from_rgb(33, 35, 43);
-const TEXT: Color32 = Color32::from_rgb(232, 234, 237);
-const TEXT_DIM: Color32 = Color32::from_rgb(168, 174, 186);
-const TEXT_FAINT: Color32 = Color32::from_rgb(150, 156, 168);
-pub const OK: Color32 = Color32::from_rgb(63, 200, 108);
-pub const WARN: Color32 = Color32::from_rgb(233, 168, 78);
-pub const BAD: Color32 = Color32::from_rgb(233, 96, 96);
-
-// ---------- small widgets ----------
-
-/// 256x256 RGBA rendered by `tools/make_icon.py`; no image-decoding dependency.
-const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-tight.rgba");
-
-fn icon_texture(ctx: &egui::Context) -> egui::TextureHandle {
-    ctx.load_texture(
-        "riverrun-icon",
-        egui::ColorImage::from_rgba_unmultiplied([256, 256], ICON_RGBA),
-        egui::TextureOptions::LINEAR,
-    )
-}
-
-fn icon_mark(ui: &mut egui::Ui, side: f32, tex: Option<&egui::TextureHandle>) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    if let Some(t) = tex {
-        ui.painter().image(
-            t.id(),
-            rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    }
-}
-
-/// iOS-style toggle. Returns true on the frame it is clicked.
-fn switch_ui(ui: &mut egui::Ui, on: &mut bool) -> bool {
-    let size = egui::vec2(34.0, 19.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let clicked = resp.clicked();
-    if clicked {
-        *on = !*on;
-        ui.ctx().request_repaint();
-    }
-    let hovered = resp.hovered();
-    let track = if *on {
-        if hovered {
-            Color32::from_rgb(30, 148, 255)
-        } else {
-            ACCENT
-        }
-    } else if hovered {
-        Color32::from_rgb(78, 82, 92)
-    } else {
-        Color32::from_rgb(62, 65, 74)
-    };
-    ui.painter().rect_filled(rect, 9.5, track);
-    let knob_x = if *on { rect.right() - 9.0 } else { rect.left() + 9.0 };
-    ui.painter()
-        .circle_filled(egui::pos2(knob_x, rect.center().y), 7.5, Color32::WHITE);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    clicked
-}
-
-fn folder_mark(ui: &mut egui::Ui, side: f32, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    let p = ui.painter();
-    let r = rect.width() * 0.10;
-    // tab, then body: one silhouette
-    p.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(rect.left() + r, rect.top() + r),
-            egui::pos2(rect.left() + rect.width() * 0.54, rect.top() + rect.height() * 0.34),
-        ),
-        egui::CornerRadius {
-            nw: 2,
-            ne: 2,
-            sw: 0,
-            se: 0,
-        },
-        color,
-    );
-    p.rect_filled(
-        egui::Rect::from_min_max(
-            egui::pos2(rect.left() + r, rect.top() + rect.height() * 0.26),
-            egui::pos2(rect.right() - r, rect.bottom() - r),
-        ),
-        2.5,
-        color,
-    );
-}
-
-/// Drag grip: two columns of dots. Returns its rect so a drag sense can be attached.
-fn grip(ui: &mut egui::Ui) -> egui::Rect {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(12.0, 22.0), egui::Sense::hover());
-    let p = ui.painter();
-    let c = rect.center();
-    for i in 0..3 {
-        let y = c.y - 5.0 + i as f32 * 5.0;
-        p.circle_filled(egui::pos2(c.x - 2.5, y), 1.1, TEXT_FAINT);
-        p.circle_filled(egui::pos2(c.x + 2.5, y), 1.1, TEXT_FAINT);
-    }
-    resp.on_hover_text("Drag to reorder");
-    rect
-}
-
-/// Uppercase pill used for condition/action kinds.
-fn chip(ui: &mut egui::Ui, text: &str, tone: Color32) {
-    let text = text.to_uppercase();
-    let galley = ui.painter().layout_no_wrap(
-        text,
-        FontId::proportional(9.5),
-        Color32::from_rgb(226, 232, 240),
-    );
-    let pad = egui::vec2(7.0, 2.0);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        4.0,
-        Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), 40),
-    );
-    ui.painter()
-        .galley(rect.min + pad, galley, Color32::from_rgb(226, 232, 240));
-}
-
-fn soft_pill(ui: &mut egui::Ui, text: &str) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), FontId::proportional(10.0), TEXT_DIM);
-    let pad = egui::vec2(7.0, 2.0);
-    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
-    ui.painter().rect_filled(rect, 8.0, BG_CARD_HI);
-    ui.painter().galley(rect.min + pad, galley, TEXT_DIM);
-}
-
-fn ghost(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).size(11.5).color(TEXT_DIM))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(6.0)
-            .min_size(egui::vec2(0.0, 22.0)),
-    )
-}
-
-fn ghost_danger(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let r = ui.add(
-        egui::Button::new(RichText::new(text).size(11.5).color(BAD))
-            .fill(Color32::from_rgb(52, 32, 34))
-            .stroke(Stroke::new(1.0, Color32::from_rgb(92, 52, 52)))
-            .corner_radius(6.0)
-            .min_size(egui::vec2(0.0, 22.0)),
-    );
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn primary(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
-    let r = ui.add(
-        egui::Button::new(RichText::new(text).size(12.5).strong())
-            .fill(ACCENT)
-            .corner_radius(8.0)
-            .min_size(egui::vec2(width, 28.0)),
-    );
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-fn secondary(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
-    let r = ui.add(
-        egui::Button::new(RichText::new(text).size(12.5).color(Color32::from_rgb(238, 240, 244)))
-            .fill(BG_CARD_HI)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(8.0)
-            .min_size(egui::vec2(width, 28.0)),
-    );
-    r.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// Text input with a real border so it reads as a field, not as text.
-fn field(ui: &mut egui::Ui, buf: &mut String, hint: &str, width: f32) {
-    egui::Frame::NONE
-        .fill(BG_CARD_HI)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::symmetric(6, 4))
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(buf)
-                    .frame(egui::Frame::NONE)
-                    .desired_width(width)
-                    .hint_text(hint),
-            );
-        });
-}
-
-fn section_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        RichText::new(text.to_uppercase())
-            .size(10.0)
-            .strong()
-            .color(TEXT_FAINT),
-    );
-}
-
-fn status_dot(ui: &mut egui::Ui, color: Color32, radius: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(radius * 2.0, radius * 2.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), radius, color);
-}
-
-// ---------- app state ----------
+/// Space the real title bar floats over.
+const TITLE_BAR: f32 = 28.0;
+/// Left part of a rule: drag handle and the stream.
+const GUTTER: f32 = 50.0;
+const STREAM_X: f32 = 32.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -241,8 +28,10 @@ pub enum Tab {
 
 struct Toast {
     text: String,
-    at: Instant,
+    until: Instant,
     bad: bool,
+    /// what "Undo" puts back
+    removed: Option<(Option<Folder>, Vec<Rule>)>,
 }
 
 pub struct CaptureState {
@@ -252,65 +41,44 @@ pub struct CaptureState {
     pub started: Instant,
 }
 
-/// Ids of the macOS status-bar menu items (built in main).
-#[derive(Clone)]
-pub struct MenuIds {
-    pub pause: tray_icon::menu::MenuId,
-    pub run: tray_icon::menu::MenuId,
-    pub show: tray_icon::menu::MenuId,
-    pub settings: tray_icon::menu::MenuId,
-    pub quit: tray_icon::menu::MenuId,
-    pub pause_item: tray_icon::menu::CheckMenuItem,
-}
-
-#[derive(Default)]
-struct RuleIntent {
-    edit: Option<String>,
-    duplicate: Option<String>,
-    delete: Option<String>,
-    toggle: Option<(String, bool)>,
-    collapse: Option<String>,
-    reorder: Option<(String, usize)>,
+enum Intent {
+    Edit(String),
+    Duplicate(String),
+    Delete(String),
+    Toggle(String, bool),
+    /// rule, and the gap it goes into: 0 = above the first one
+    Move(String, usize),
 }
 
 pub struct App {
-    pub core: Arc<Core>,
-    pub selected_folder: Option<String>,
-    pub tab: Tab,
-    pub editing: Option<Rule>,
-    pub editing_is_new: bool,
-    pub validation: Vec<String>,
-    pub settings_open: bool,
-    pub preview: Vec<engine::RunResult>,
-    pub preview_scanned: usize,
-    pub preview_truncated: bool,
+    core: Arc<Core>,
+    selected_folder: Option<String>,
+    tab: Tab,
+    editing: Option<Rule>,
+    /// the rule as it was when the editor opened
+    unedited: String,
+    editing_is_new: bool,
+    focus_name: bool,
+    validation: Vec<String>,
+    settings_open: bool,
+    new_tag: String,
+    preview: Vec<engine::RunResult>,
+    preview_scanned: usize,
+    preview_truncated: bool,
     toasts: Vec<Toast>,
-    pub capture: Option<CaptureState>,
-    pub frame_no: u32,
-    pub menu_ids: Option<MenuIds>,
-    pub collapsed_rules: HashSet<String>,
+    capture: Option<CaptureState>,
+    frame_no: u32,
     /// frames left to keep the window hidden (eframe shows it after the first paint)
     hide_frames: u8,
     dock_applied: bool,
     menu_events: Arc<Mutex<Vec<tray_icon::menu::MenuEvent>>>,
     icon: Option<egui::TextureHandle>,
     last_save_check: Instant,
-    saved_at: Option<Instant>,
 }
 
 impl App {
-    pub fn with_core_and_capture(
-        core: Arc<Core>,
-        capture: Option<CaptureState>,
-        menu_ids: Option<MenuIds>,
-        start_hidden: bool,
-    ) -> Self {
-        let selected = core
-            .store
-            .lk()
-            .folders_sorted()
-            .first()
-            .map(|f| f.id.clone());
+    pub fn with_core_and_capture(core: Arc<Core>, capture: Option<CaptureState>, start_hidden: bool) -> Self {
+        let selected = core.store.lk().folders_sorted().first().map(|f| f.id.clone());
         // macOS pushes menu clicks to us, so nothing has to poll for them
         let menu_events: Arc<Mutex<Vec<_>>> = Default::default();
         {
@@ -320,130 +88,140 @@ impl App {
                 core.repaint();
             }));
         }
-        let is_shot = capture.is_some();
         let mut app = App {
             core,
             selected_folder: selected,
             tab: Tab::Rules,
             editing: None,
+            unedited: String::new(),
             editing_is_new: false,
+            focus_name: false,
             validation: vec![],
             settings_open: false,
+            new_tag: String::new(),
             preview: vec![],
             preview_scanned: 0,
             preview_truncated: false,
             toasts: vec![],
             capture,
             frame_no: 0,
-            menu_ids,
-            collapsed_rules: Default::default(),
             hide_frames: if start_hidden { 2 } else { 0 },
             dock_applied: false,
             menu_events,
             icon: None,
             last_save_check: Instant::now(),
-            saved_at: None,
         };
-        // screenshot helper: RIVERRUN_SHOT_VIEW=editor|settings|preview
-        if is_shot {
-            if let Ok(view) = std::env::var("RIVERRUN_SHOT_VIEW") {
-                let folder_id = app
-                    .core
-                    .store
-                    .lk()
-                    .folders_sorted()
-                    .first()
-                    .map(|f| f.id.clone());
-                match view.as_str() {
-                    "editor" => {
-                        if let Some(fid) = folder_id {
-                            app.start_new_rule(&fid);
-                            if let Some(rule) = app.editing.as_mut() {
-                                rule.name = "Sort invoices".into();
-                                rule.mandatory = vec![Condition {
-                                    id: new_id(),
-                                    kind: "extension".into(),
-                                    operator: "is".into(),
-                                    value: "pdf".into(),
-                                }];
-                                rule.optional = vec![Condition {
-                                    id: new_id(),
-                                    kind: "contents".into(),
-                                    operator: "contains".into(),
-                                    value: "invoice".into(),
-                                }];
-                                rule.actions = vec![Action {
-                                    id: new_id(),
-                                    kind: "move_to_folder".into(),
-                                    params: [
-                                        ("destination".to_string(), "~/Documents/Invoices/{year}".to_string()),
-                                        ("conflict".to_string(), "rename".to_string()),
-                                    ]
-                                    .into_iter()
-                                    .collect(),
-                                    position: 0,
-                                }];
-                            }
-                        }
-                    }
-                    "settings" => app.settings_open = true,
-                    "preview" => {
-                        app.tab = Tab::Preview;
-                        app.preview_scanned = 812;
-                        let mk = |path: &str, rule: &str, out: engine::Outcome, act: &str| {
-                            engine::RunResult {
-                                path: path.into(),
-                                rule_id: "r".into(),
-                                rule_name: rule.into(),
-                                condition_preview: vec![
-                                    (r#"MUST Extension is "pdf""#.to_string(), true),
-                                    (r#"ANY Contents contains "invoice""#.to_string(), true),
-                                ],
-                                action_summary: vec![act.into()],
-                                outcome: out,
-                                undo: None,
-                                final_path: None,
-                                copies: vec![],
-                                retry: false,
-                                done: vec![],
-                            }
-                        };
-                        app.preview = vec![
-                            mk(
-                                "/Users/me/Downloads/ACME invoice 2041.pdf",
-                                "Sort invoices",
-                                engine::Outcome::WouldRun,
-                                "Move to /Users/me/Documents/Invoices/2026",
-                            ),
-                            mk(
-                                "/Users/me/Downloads/scan_0007.pdf",
-                                "Sort invoices",
-                                engine::Outcome::WouldSkip,
-                                "Skip — a file already exists there",
-                            ),
-                        ];
-                    }
-                    _ => {}
-                }
-            }
+        if app.capture.is_some() {
+            app.stage_screenshot();
         }
         app
     }
 
+    /// RIVERRUN_SHOT_VIEW=editor|settings|preview|history|empty picks what --screenshot shows.
+    fn stage_screenshot(&mut self) {
+        let Some(folder) = self.selected_folder.clone() else { return };
+        match std::env::var("RIVERRUN_SHOT_VIEW").unwrap_or_default().as_str() {
+            "editor" => {
+                self.start_new_rule(&folder);
+                let Some(rule) = self.editing.as_mut() else { return };
+                let cond = |kind: &str, operator: &str, value: &str| Condition {
+                    id: new_id(),
+                    kind: kind.into(),
+                    operator: operator.into(),
+                    value: value.into(),
+                };
+                rule.name = "Sort invoices".into();
+                rule.mandatory = vec![cond("extension", "is", "pdf")];
+                rule.optional = vec![cond("contents", "contains", "invoice"), cond("name", "contains", "receipt")];
+                let params = [("destination", "~/Documents/Invoices/{year}"), ("conflict", "rename")];
+                for (position, kind) in ["move_to_folder", "add_tag"].iter().enumerate() {
+                    rule.actions.push(Action {
+                        id: new_id(),
+                        kind: kind.to_string(),
+                        params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                        position,
+                    });
+                }
+            }
+            "settings" => self.settings_open = true,
+            "preview" => {
+                self.tab = Tab::Preview;
+                self.preview_scanned = 812;
+                let mk = |path: &str, out: engine::Outcome, act: &str| engine::RunResult {
+                    path: path.into(),
+                    rule_id: "r".into(),
+                    rule_name: "Sort invoices".into(),
+                    condition_preview: vec![
+                        (r#"MUST Extension is "pdf""#.to_string(), true),
+                        (r#"ANY Contents contains "invoice""#.to_string(), true),
+                    ],
+                    action_summary: vec![act.into()],
+                    outcome: out,
+                    undo: None,
+                    final_path: None,
+                    copies: vec![],
+                    retry: false,
+                    done: vec![],
+                };
+                self.preview = vec![
+                    mk(
+                        "/Users/me/Downloads/ACME invoice 2041.pdf",
+                        engine::Outcome::WouldRun,
+                        "Move to /Users/me/Documents/Invoices/2026",
+                    ),
+                    mk(
+                        "/Users/me/Downloads/scan_0007.pdf",
+                        engine::Outcome::WouldSkip,
+                        "Skip: a file already exists there",
+                    ),
+                ];
+            }
+            "history" => {
+                self.tab = Tab::History;
+                let why = "Drive \u{201c}Media\u{201d} isn't connected";
+                self.core.problems.lk().insert(folder.clone(), why.into());
+                let mut store = self.core.store.lk();
+                let rule = store.rules_for(&folder).first().map(|r| (r.id.clone(), r.name.clone()));
+                let Some((rule_id, rule_name)) = rule else { return };
+                let rows = [
+                    ("IMG_4081.jpg", "applied", "Moved to /Volumes/Media/photos", 0),
+                    ("bracket-v4.step", "applied", "Moved to /Volumes/Archive/3D prints", 1),
+                    ("Screenshot 12.png", "failed", "Drive \u{201c}Media\u{201d} isn't connected", 5),
+                    ("old-backup.zip", "undone", "Moved to Trash", 30),
+                ];
+                for (file, status, message, hours) in rows.into_iter().rev() {
+                    store.history.push(HistoryEntry {
+                        id: new_id(),
+                        rule_id: Some(rule_id.clone()),
+                        rule_name: rule_name.clone(),
+                        original_path: format!("/Users/me/Downloads/{file}"),
+                        status: status.into(),
+                        message: Some(message.into()),
+                        reversible: status == "applied",
+                        created_at: now_secs() - hours * 3600,
+                        ..Default::default()
+                    });
+                }
+            }
+            "empty" => {
+                self.core.store.lk().folders.clear();
+                self.selected_folder = None;
+            }
+            _ => {}
+        }
+    }
+
     fn toast(&mut self, msg: impl Into<String>) {
-        self.push_toast(msg.into(), false);
+        self.push_toast(msg.into(), false, None);
     }
 
     fn toast_err(&mut self, msg: impl Into<String>) {
-        self.push_toast(msg.into(), true);
+        self.push_toast(msg.into(), true, None);
     }
 
-    fn push_toast(&mut self, text: String, bad: bool) {
-        self.toasts.push(Toast {
-            text,
-            at: Instant::now(),
-            bad,
-        });
+    fn push_toast(&mut self, text: String, bad: bool, removed: Option<(Option<Folder>, Vec<Rule>)>) {
+        let secs = if bad || removed.is_some() { 8 } else { 4 };
+        self.toasts.push(Toast { text, until: Instant::now() + Duration::from_secs(secs), bad, removed });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -465,9 +243,8 @@ impl App {
         self.last_save_check = Instant::now();
         match self.core.save() {
             Ok(true) => {
-                self.core.ctx.get().inspect(|c| c.request_repaint_after(Duration::from_secs(3)));
-                self.saved_at = Some(Instant::now());
                 self.core.send(crate::watcher::Msg::Reconcile);
+                crate::tray::refresh(&self.core);
             }
             Ok(false) => {}
             Err(e) => self.toast_err(format!("Could not save: {}", e)),
@@ -482,7 +259,7 @@ impl App {
         let inbox = std::mem::take(&mut *self.core.inbox.lk());
         for msg in inbox {
             match msg {
-                UiMsg::Toast { text, bad } => self.push_toast(text, bad),
+                UiMsg::Toast { text, bad } => self.push_toast(text, bad, None),
                 UiMsg::Preview { mut results, scanned } => {
                     let limit = self.core.store.lk().settings.preview_limit.max(1);
                     self.preview_truncated = results.len() > limit;
@@ -492,64 +269,155 @@ impl App {
                 }
             }
         }
-        let Some(ids) = self.menu_ids.clone() else {
-            return;
-        };
         let clicks = std::mem::take(&mut *self.menu_events.lk());
         for ev in clicks {
-            if ev.id == ids.pause {
-                let now_paused = {
-                    let s = &mut self.core.store.lk().settings;
-                    s.watching_paused = !s.watching_paused;
-                    s.watching_paused
-                };
-                self.autosave(true);
-                self.toast(if now_paused {
-                    "Paused — rules only run with Run Now"
-                } else {
-                    "Watching folders again"
-                });
-            } else if ev.id == ids.run {
-                crate::watcher::run_now(&self.core, None, false);
-            } else if ev.id == ids.show {
-                show = true;
-            } else if ev.id == ids.settings {
-                show = true;
-                self.settings_open = true;
-            } else if ev.id == ids.quit {
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                self.core.shutdown();
-                std::process::exit(0);
-            }
+            show |= self.menu_click(ctx, ev.id.as_ref());
         }
-        ids.pause_item.set_checked(self.core.store.lk().settings.watching_paused);
+        crate::tray::refresh(&self.core);
         if show {
             self.hide_frames = 0;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            self.show_window(ctx, true);
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
     }
 
-    fn runs_for(&self, rule_id: &str, days: u64) -> usize {
-        let store = self.core.store.lk();
-        let cutoff = now_secs().saturating_sub(days * 86400);
-        store
-            .history
-            .iter()
-            .filter(|h| h.rule_id.as_deref() == Some(rule_id) && h.created_at >= cutoff)
-            .count()
+    /// The Dock icon goes away with the window. A Dock app without windows looks finished:
+    /// tools that quit such apps would stop the watching with it.
+    fn show_window(&self, ctx: &egui::Context, on: bool) {
+        crate::set_dock_icon_visible(on && self.core.store.lk().settings.show_dock_icon);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(on));
+    }
+
+    /// Ids are made in tray.rs: a verb, then what it applies to. True = bring up the window.
+    fn menu_click(&mut self, ctx: &egui::Context, id: &str) -> bool {
+        let (verb, arg) = id.split_once(':').unwrap_or((id, ""));
+        match verb {
+            "show" => return true,
+            "settings" => {
+                self.settings_open = true;
+                return true;
+            }
+            "folder" => {
+                self.go_to_folder(arg);
+                return true;
+            }
+            "failed" => {
+                // the folder of the latest failure
+                let folder = {
+                    let store = self.core.store.lk();
+                    let last = store.history.iter().rev().find(|h| h.status == "failed");
+                    last.and_then(|h| store.rules.iter().find(|r| Some(&r.id) == h.rule_id.as_ref()))
+                        .map(|r| r.folder_id.clone())
+                };
+                if self.go_to_folder(&folder.or(self.selected_folder.clone()).unwrap_or_default()) {
+                    self.tab = Tab::History;
+                }
+                return true;
+            }
+            "pause" => {
+                let until = match arg {
+                    "hour" => now_secs() + 3600,
+                    "day" => engine::tomorrow(now_secs()),
+                    _ => 0,
+                };
+                self.core.store.lk().settings.pause(until);
+                self.autosave(true);
+            }
+            "resume" => {
+                self.core.store.lk().settings.resume();
+                self.autosave(true);
+            }
+            "run" => crate::watcher::run_now(&self.core, Some(arg.to_string()).filter(|a| !a.is_empty()), false),
+            "undo" => crate::watcher::undo(&self.core, arg.to_string()),
+            "reveal" => return !self.reveal_entry(arg),
+            "open" => {
+                let path = self.core.store.lk().folders.iter().find(|f| f.id == arg).map(|f| shellexpand(&f.path));
+                path.inspect(|p| open(&[p]));
+            }
+            "quit" => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.core.shutdown();
+                std::process::exit(0);
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Show the file of a history entry where it is now.
+    fn reveal_entry(&mut self, id: &str) -> bool {
+        let paths = {
+            let store = self.core.store.lk();
+            let entry = store.history.iter().find(|h| h.id == id);
+            entry.map(|h| [h.result_path.clone(), h.original_path.clone()]).unwrap_or_default()
+        };
+        let here = paths.iter().find(|p| !p.is_empty() && std::path::Path::new(p).exists());
+        match here {
+            Some(p) => open(&["-R", p]),
+            None => self.toast_err("That file isn't there any more"),
+        }
+        here.is_some()
+    }
+
+    fn is_edited(&self) -> bool {
+        self.editing.as_ref().is_some_and(|r| serde_json::to_string(r).unwrap_or_default() != self.unedited)
+    }
+
+    /// Close the editor unless that would lose something.
+    fn leave_editor(&mut self) -> bool {
+        if self.is_edited() {
+            self.settings_open = false;
+            self.toast("Save the rule or press Cancel first");
+            return false;
+        }
+        self.close_editor();
+        true
+    }
+
+    fn close_editor(&mut self) {
+        self.editing = None;
+        self.validation.clear();
+    }
+
+    fn go_to_folder(&mut self, id: &str) -> bool {
+        if !self.leave_editor() {
+            return false;
+        }
+        self.settings_open = false;
+        if self.selected_folder.as_deref() != Some(id) {
+            self.selected_folder = Some(id.to_string());
+            self.preview.clear();
+        }
+        true
     }
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        // Closing only puts the window away; watching goes on in the menu bar.
+        // The event has to go before egui sees it: while the window is hidden eframe keeps
+        // unused input for later, and a kept close would quit the app at the next wake-up.
+        let Some(viewport) = input.viewports.get_mut(&input.viewport_id) else { return };
+        let before = viewport.events.len();
+        viewport.events.retain(|e| *e != egui::ViewportEvent::Close);
+        if viewport.events.len() < before {
+            self.show_window(ctx, false);
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // runs even when the window is hidden, but only when something asks for it:
         // a menu click, a finished run, a second launch
         if !self.dock_applied && self.capture.is_none() {
             self.dock_applied = true;
-            crate::set_dock_icon_visible(self.core.store.lk().settings.show_dock_icon);
+            crate::set_dock_icon_visible(self.hide_frames == 0 && self.core.store.lk().settings.show_dock_icon);
+            // after launch, when AppKit has put its own handler in place
+            crate::on_reopen(self.core.clone());
         }
         self.poll_background(ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
+            self.show_window(ctx, false);
+        }
         if self.hide_frames > 0 {
             self.hide_frames -= 1;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -563,63 +431,42 @@ impl eframe::App for App {
         }
     }
 
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        c().bg.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frame_no += 1;
         if self.frame_no == 1 {
-            ctx.all_styles_mut(|style| {
-                let v = &mut style.visuals;
-                v.dark_mode = true;
-                v.panel_fill = BG_APP;
-                v.window_fill = BG_CARD;
-                v.extreme_bg_color = BG_SUNKEN;
-                v.faint_bg_color = Color32::from_additive_luminance(4);
-                v.code_bg_color = BG_SUNKEN;
-                v.selection.bg_fill = ACCENT_DIM;
-                v.override_text_color = Some(TEXT);
-                v.widgets.noninteractive.bg_stroke = Stroke::NONE;
-                v.widgets.inactive.bg_fill = BG_CARD_HI;
-                v.widgets.inactive.weak_bg_fill = BG_CARD_HI;
-                v.widgets.hovered.bg_fill = Color32::from_rgb(45, 48, 58);
-                v.widgets.hovered.weak_bg_fill = Color32::from_rgb(45, 48, 58);
-                v.widgets.active.bg_fill = Color32::from_rgb(52, 56, 68);
-                v.widgets.active.weak_bg_fill = Color32::from_rgb(52, 56, 68);
-                style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-                style.spacing.scroll = egui::style::ScrollStyle::thin();
-                style.spacing.scroll.bar_width = 6.0;
-                style.spacing.scroll.floating = true;
-                style.spacing.button_padding = egui::vec2(9.0, 4.0);
-            });
-        }
-        if self.frame_no == 1 {
-            self.icon = Some(icon_texture(&ctx));
-        }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.editing.is_some() {
-                self.cancel_editor();
-            } else if self.settings_open {
-                self.settings_open = false;
+            let image = egui::ColorImage::from_rgba_unmultiplied([256, 256], ICON_RGBA);
+            self.icon = Some(ctx.load_texture("icon", image, egui::TextureOptions::LINEAR));
+            match std::env::var("RIVERRUN_SHOT_THEME").as_deref() {
+                Ok("light") if self.capture.is_some() => ctx.set_theme(egui::Theme::Light),
+                Ok("dark") if self.capture.is_some() => ctx.set_theme(egui::Theme::Dark),
+                _ => {}
             }
+        }
+        follow_theme(&ctx);
+        let popup = ctx.any_popup_open();
+        let (esc, comma) = ctx.input_mut(|i| {
+            let esc = !popup && i.key_pressed(egui::Key::Escape);
+            (esc, i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma))
+        });
+        if comma {
+            self.settings_open = true;
+        } else if esc && self.settings_open {
+            self.settings_open = false;
+        } else if esc && self.editing.is_some() {
+            self.leave_editor();
         }
         // keep frames advancing while a screenshot is pending (egui idles without events)
         if matches!(&self.capture, Some(c) if !c.done) {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        self.chrome(ui);
+        self.title_bar(ui);
         self.sidebar(ui);
-        // the rule editor is its own panel so it never squeezes the list
-        if self.editing.is_some() && !self.settings_open {
-            egui::Panel::right("editor")
-                .resizable(false)
-                .exact_size(440.0)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0, BORDER)),
-                )
-                .show(ui, |ui| self.show_editor(ui));
-        }
         self.main_panel(ui);
         self.toasts_ui(&ctx);
         self.capture_frame(&ctx);
@@ -627,670 +474,395 @@ impl eframe::App for App {
     }
 }
 
-impl App {
-    // ---------- window chrome ----------
+/// 256x256 RGBA made by tools/make_icon.py; saves an image decoder.
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon-tight.rgba");
 
-    fn chrome(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        egui::Panel::top("chrome")
-            .exact_size(30.0)
-            .frame(egui::Frame::NONE.fill(BG_SIDEBAR))
-            .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(13.0);
-                    let colors = [
-                        (Color32::from_rgb(255, 95, 86), "close"),
-                        (Color32::from_rgb(255, 189, 46), "min"),
-                        (Color32::from_rgb(40, 200, 64), "zoom"),
-                    ];
-                    for (color, action) in colors {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::click());
-                        let painted = if resp.hovered() {
-                            color.gamma_multiply(0.85)
-                        } else {
-                            color
-                        };
-                        ui.painter().circle_filled(rect.center(), 6.0, painted);
-                        if resp.clicked() {
-                            use egui::ViewportCommand;
-                            match action {
-                                // close hides the window; watching continues in the menu bar
-                                "close" => ctx.send_viewport_cmd(ViewportCommand::Visible(false)),
-                                "min" => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
-                                _ => {
-                                    let full = ctx
-                                        .input(|i| i.viewport().fullscreen.unwrap_or(false));
-                                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
-                                }
-                            }
-                        }
-                    }
-                    // drag anywhere in the empty strip
-                    let avail = ui.available_size();
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(avail.x, 26.0), egui::Sense::drag());
-                    if resp.dragged() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        "Riverrun",
-                        FontId::proportional(10.5),
-                        TEXT_FAINT,
-                    );
-                });
-            });
+impl App {
+    /// macOS draws the buttons; we only make the strip behind them behave like a title bar.
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        let strip = Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), TITLE_BAR));
+        let resp = ui.interact(strip, ui.scope_id().with("title bar"), Sense::click_and_drag());
+        if resp.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if resp.double_clicked() {
+            let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+        }
+    }
+
+    fn mark(&self, ui: &mut egui::Ui, side: f32) {
+        let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(side), Sense::hover());
+        if let Some(t) = &self.icon {
+            let uv = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            ui.painter().image(t.id(), rect, uv, Color32::WHITE);
+        }
     }
 
     // ---------- sidebar ----------
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::left("folders")
-            .resizable(false)
-            .exact_size(238.0)
-            .frame(egui::Frame::NONE.fill(BG_SIDEBAR).inner_margin(egui::Margin {
-                left: 16,
-                right: 14,
-                top: 14,
-                bottom: 12,
-            }))
-            .show(ui, |ui| {
-                // identity
-                ui.horizontal(|ui| {
-                    icon_mark(ui, 28.0, self.icon.as_ref());
-                    ui.add_space(3.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Riverrun").size(16.0).strong().color(TEXT));
-                        ui.label(RichText::new("File automation").size(10.0).color(TEXT_FAINT));
-                    });
-                });
-                ui.add_space(14.0);
-
-                // watching card
-                let paused = self.core.store.lk().settings.watching_paused;
-                egui::Frame::NONE
-                    .fill(BG_CARD)
-                    .corner_radius(10.0)
-                    .inner_margin(egui::Margin::symmetric(11, 9))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            status_dot(
-                                ui,
-                                if paused { WARN } else { OK },
-                                4.0,
-                            );
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(if paused { "Paused" } else { "Watching" })
-                                        .size(13.0)
-                                        .strong()
-                                        .color(TEXT),
-                                );
-                                ui.label(
-                                    RichText::new(if paused {
-                                        "Rules wait for Run Now"
-                                    } else {
-                                        "Rules run automatically"
-                                    })
-                                    .size(10.0)
-                                    .color(if paused { WARN } else { TEXT_DIM }),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let mut on = !paused;
-                                    if switch_ui(ui, &mut on) {
-                                        let mut s = self.core.store.lk();
-                                        s.settings.watching_paused = !on;
-                                        drop(s);
-                                        self.toast(if on {
-                                            "Watching folders again"
-                                        } else {
-                                            "Paused — rules only run with Run Now"
-                                        });
-                                    }
-                                },
-                            );
-                        });
-                    });
-                ui.add_space(16.0);
-
-                // folders header
-                ui.horizontal(|ui| {
-                    section_label(ui, "Watched folders");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let add = ui.add(
-                            egui::Button::new(RichText::new("+").size(13.0).color(TEXT))
-                                .fill(BG_CARD_HI)
-                                .corner_radius(6.0)
-                                .min_size(egui::vec2(24.0, 22.0)),
-                        );
-                        if add.on_hover_text("Watch another folder").clicked() {
-                            self.pick_folder();
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-
-                let folders: Vec<Folder> = {
-                    let store = self.core.store.lk();
-                    store.folders_sorted().into_iter().cloned().collect()
-                };
-                if folders.is_empty() {
-                    ui.label(
-                        RichText::new("No folders yet. Press + to pick one.")
-                            .size(11.0)
-                            .color(TEXT_FAINT),
-                    );
-                }
-                let mut select: Option<String> = None;
-                let mut toggles: Vec<(String, bool)> = vec![];
-                let mut remove: Option<String> = None;
-                let mut reveal: Option<String> = None;
-                let problems = self.core.problems.lk().clone();
-                egui::ScrollArea::vertical()
-                    .id_salt("folder_scroll")
-                    .auto_shrink([false, false])
-                    .max_height((ui.available_height() - 54.0).max(80.0))
-                    .show(ui, |ui| {
-                        for f in &folders {
-                            let selected = self.selected_folder.as_deref() == Some(f.id.as_str());
-                            let name = last_component(&f.path);
-                            let full = shellexpand(&f.path);
-                            let mut on = f.enabled;
-                            let inner = egui::Frame::NONE
-                                .fill(if selected {
-                                    Color32::from_rgb(24, 30, 42)
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .corner_radius(9.0)
-                                .inner_margin(egui::Margin::symmetric(8, 7))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        folder_mark(
-                                            ui,
-                                            18.0,
-                                            if selected { ACCENT } else { ACCENT_DIM },
-                                        );
-                                        let controls = 34.0 + ui.spacing().item_spacing.x * 2.0;
-                                        let text_w =
-                                            (ui.available_width() - controls).max(60.0);
-                                        ui.vertical(|ui| {
-                                            ui.set_width(text_w);
-                                            let problem = problems.get(&f.id);
-                                            ui.horizontal(|ui| {
-                                                if problem.is_some() {
-                                                    status_dot(ui, BAD, 3.0);
-                                                }
-                                                let name_resp = ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&name)
-                                                            .size(13.0)
-                                                            .strong()
-                                                            .color(if selected {
-                                                                TEXT
-                                                            } else {
-                                                                TEXT_DIM
-                                                            }),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                if let Some(why) = problem {
-                                                    name_resp.on_hover_text(why);
-                                                }
-                                            });
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(problem.unwrap_or(&full))
-                                                        .size(9.0)
-                                                        .color(if problem.is_some() {
-                                                            BAD
-                                                        } else {
-                                                            TEXT_FAINT
-                                                        }),
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&full);
-                                        });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if switch_ui(ui, &mut on) {
-                                                    toggles.push((f.id.clone(), on));
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                            let resp = ui.interact(
-                                inner.response.rect,
-                                egui::Id::unique(("folder", &f.id)),
-                                egui::Sense::click(),
-                            );
-                            if resp.hovered() && !selected {
-                                ui.painter().rect_filled(
-                                    inner.response.rect,
-                                    9.0,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 6),
-                                );
-                            }
-                            if resp.clicked() {
-                                select = Some(f.id.clone());
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button("Reveal in Finder").clicked() {
-                                    reveal = Some(f.path.clone());
-                                }
-                                if ui.button("Remove folder").clicked() {
-                                    remove = Some(f.id.clone());
-                                }
-                            });
-                            ui.add_space(2.0);
-                        }
-                    });
-
-                for (id, on) in toggles {
-                    if let Some(f) = self.core.store.lk().folders.iter_mut().find(|f| f.id == id) {
-                        f.enabled = on;
+        let frame = egui::Frame::NONE.fill(c().side).inner_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: TITLE_BAR as i8 + 8,
+            bottom: 10,
+        });
+        let panel = egui::Panel::left("folders").resizable(false).exact_size(236.0);
+        panel.show_separator_line(false).frame(frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(bold("Folders", 12.0, c().dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, Icon::Plus, "Watch another folder").clicked() {
+                        self.pick_folder();
                     }
-                }
-                if let Some(sel) = select {
-                    self.selected_folder = Some(sel);
-                    self.preview.clear();
-                }
-                if let Some(path) = reveal {
-                    let _ = std::process::Command::new("/usr/bin/open")
-                        .arg("-R")
-                        .arg(shellexpand(&path))
-                        .spawn();
-                }
-                if let Some(id) = remove {
-                    let (name, n_rules) = {
-                        let store = self.core.store.lk();
-                        let name = store
-                            .folders
-                            .iter()
-                            .find(|f| f.id == id)
-                            .map(|f| last_component(&f.path))
-                            .unwrap_or_default();
-                        let n = store.rules.iter().filter(|r| r.folder_id == id).count();
-                        (name, n)
-                    };
-                    {
-                        let mut store = self.core.store.lk();
-                        store.folders.retain(|f| f.id != id);
-                        store.rules.retain(|r| r.folder_id != id);
-                    }
-                    if self.selected_folder.as_deref() == Some(id.as_str()) {
-                        self.selected_folder = self
-                            .core
-                            .store
-                            .lk()
-                            .folders_sorted()
-                            .first()
-                            .map(|f| f.id.clone());
-                    }
-                    self.autosave(true);
-                    self.toast(format!("Removed {} and its {} rule(s)", name, n_rules));
-                }
-
-                // footer
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(6.0);
-                    let saved = self
-                        .saved_at
-                        .map(|t| t.elapsed().as_secs() < 3)
-                        .unwrap_or(false);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if saved { "Saved" } else { "" })
-                                .size(9.5)
-                                .color(TEXT_FAINT),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                let label = "Settings";
-                                let w = ui.available_width();
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(label).size(12.0).color(TEXT),
-                                        )
-                                        .fill(BG_CARD)
-                                        .stroke(Stroke::new(1.0, BORDER))
-                                        .corner_radius(8.0)
-                                        .min_size(egui::vec2(w, 28.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.settings_open = !self.settings_open;
-                                }
-                            },
-                        );
-                    });
                 });
             });
+            ui.add_space(2.0);
+
+            let folders: Vec<(Folder, usize)> = {
+                let store = self.core.store.lk();
+                let rules = |f: &Folder| store.rules.iter().filter(|r| r.folder_id == f.id).count();
+                store.folders_sorted().into_iter().map(|f| (f.clone(), rules(f))).collect()
+            };
+            let problems = self.core.problems.lk().clone();
+            let list_h = (ui.available_height() - 82.0).max(80.0);
+            egui::ScrollArea::vertical().id_salt("folders").auto_shrink([false, false]).max_height(list_h).show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (f, rules) in &folders {
+                        let selected = !self.settings_open && self.selected_folder.as_deref() == Some(f.id.as_str());
+                        let resp = folder_row(ui, f, *rules, selected, problems.get(&f.id));
+                        if resp.clicked() {
+                            self.go_to_folder(&f.id);
+                        }
+                        resp.context_menu(|ui| menu_rows(ui, |ui| self.folder_menu(ui, f)));
+                    }
+                },
+            );
+
+            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    if button(ui, Kind::Quiet, Some(Icon::Sliders), "Settings").clicked() {
+                        self.settings_open = !self.settings_open;
+                    }
+                });
+                let paused = self.core.store.lk().settings.watching_paused;
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        let mut on = !paused;
+                        if switch(ui, &mut on, "Watch folders automatically") {
+                            self.set_watching(on);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let ink = if paused { c().warn } else { c().text };
+                            let status = crate::tray::status_line(&self.core);
+                            ui.add(egui::Label::new(text(status, 13.0, ink)).truncate());
+                        });
+                    });
+                });
+                ui.add_space(4.0);
+                hairline(ui);
+            });
+        });
+    }
+
+    fn set_watching(&mut self, on: bool) {
+        let s = &mut self.core.store.lk().settings;
+        if on {
+            s.resume();
+        } else {
+            s.pause(0);
+        }
+    }
+
+    fn folder_menu(&mut self, ui: &mut egui::Ui, f: &Folder) {
+        if menu_item(ui, Icon::Reveal, "Show in Finder", false) {
+            open(&[&shellexpand(&f.path)]);
+        }
+        if menu_item(ui, Icon::Trash, "Stop watching and remove", true) {
+            self.remove_folder(&f.id);
+        }
+    }
+
+    fn remove_folder(&mut self, id: &str) {
+        if self.selected_folder.as_deref() == Some(id) && !self.leave_editor() {
+            return;
+        }
+        let (folder, rules, next) = {
+            let mut store = self.core.store.lk();
+            let Some(at) = store.folders.iter().position(|f| f.id == id) else { return };
+            let folder = store.folders.remove(at);
+            let (gone, kept) = std::mem::take(&mut store.rules).into_iter().partition(|r| r.folder_id == id);
+            store.rules = kept;
+            let next = store.folders_sorted().first().map(|f| f.id.clone());
+            let gone: Vec<Rule> = gone;
+            (folder, gone, next)
+        };
+        if self.selected_folder.as_deref() == Some(id) {
+            self.selected_folder = next;
+            self.preview.clear();
+        }
+        self.autosave(true);
+        let n = rules.len();
+        let text = format!("Removed {} and its {} rule{}", folder.name(), n, if n == 1 { "" } else { "s" });
+        self.push_toast(text, false, Some((Some(folder), rules)));
+    }
+
+    fn pick_folder(&mut self) {
+        if let Some(path) = pick("folder", "Choose a folder to watch") {
+            self.watch_folder(path);
+        }
+    }
+
+    fn watch_folder(&mut self, path: String) {
+        if !self.leave_editor() {
+            return;
+        }
+        let known = {
+            let store = self.core.store.lk();
+            let known = store.folders.iter().find(|f| shellexpand(&f.path) == path);
+            known.map(|f| f.id.clone())
+        };
+        if let Some(id) = known {
+            self.go_to_folder(&id);
+            self.toast("That folder is already watched");
+            return;
+        }
+        let folder = {
+            let mut store = self.core.store.lk();
+            let priority = store.folders.iter().map(|f| f.priority + 1).max().unwrap_or(0);
+            let folder = Folder { id: new_id(), path, enabled: true, priority, created_at: now_secs() };
+            store.folders.push(folder.clone());
+            folder
+        };
+        // the watcher treats everything already in a new folder as known, so adding one
+        // never re-processes the files that were already there
+        self.go_to_folder(&folder.id);
+        self.autosave(true);
     }
 
     // ---------- main area ----------
 
     fn main_panel(&mut self, ui: &mut egui::Ui) {
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG_APP).inner_margin(egui::Margin {
-                left: 22,
-                right: 22,
-                top: 16,
-                bottom: 14,
-            }))
-            .show(ui, |ui| {
-                if self.settings_open {
-                    self.show_settings(ui);
-                    return;
-                }
-                let Some(folder) = self.current_folder() else {
-                    let st = self.core.status.lk().clone();
-                    ui.label(RichText::new(st).size(11.0).color(WARN));
-                    empty_state(
-                        ui,
-                        "No folder selected",
-                        "Add a watched folder in the sidebar, then give it rules.",
-                    );
-                    return;
-                };
-                self.header(ui, &folder);
-                ui.add_space(12.0);
-                match self.tab {
-                    Tab::Rules => self.show_rules(ui, &folder.id),
-                    Tab::Preview => self.show_preview(ui),
-                    Tab::History => self.show_history(ui, &folder.id),
-                }
-            });
+        let margin = egui::Margin { left: 28, right: 24, top: TITLE_BAR as i8, bottom: 0 };
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(c().bg).inner_margin(margin)).show(ui, |ui| {
+            if self.settings_open {
+                return self.show_settings(ui);
+            }
+            if self.editing.is_some() {
+                return self.show_editor(ui);
+            }
+            let folder = {
+                let store = self.core.store.lk();
+                store.folders.iter().find(|f| Some(&f.id) == self.selected_folder.as_ref()).cloned()
+            };
+            let Some(folder) = folder else { return self.show_welcome(ui) };
+            self.header(ui, &folder);
+            match self.tab {
+                Tab::Rules => self.show_rules(ui, &folder),
+                Tab::Preview => self.show_preview(ui, &folder),
+                Tab::History => self.show_history(ui, &folder),
+            }
+        });
     }
 
-    fn current_folder(&self) -> Option<Folder> {
-        let id = self.selected_folder.clone()?;
-        self.core
-            .store
-            .lk()
-            .folders
-            .iter()
-            .find(|f| f.id == id)
-            .cloned()
+    fn show_welcome(&mut self, ui: &mut egui::Ui) {
+        // a store that couldn't be read is explained here
+        let status = self.core.status.lk().clone();
+        if !status.is_empty() {
+            ui.add_space(8.0);
+            banner(ui, &[status], false);
+        }
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.2);
+            self.mark(ui, 76.0);
+            ui.add_space(14.0);
+            ui.label(title("Choose a folder to watch"));
+            ui.add_space(2.0);
+            ui.scope(|ui| {
+                ui.set_max_width(400.0);
+                ui.label(text(
+                    "Your rules then move, rename, tag or zip whatever lands in it. \
+                     Files that are already there are left alone.",
+                    13.0,
+                    c().dim,
+                ));
+            });
+            ui.add_space(14.0);
+            if button(ui, Kind::Primary, None, "Choose a folder\u{2026}").clicked() {
+                self.pick_folder();
+            }
+            if button(ui, Kind::Quiet, None, "Watch Downloads").clicked() {
+                self.watch_folder(shellexpand("~/Downloads"));
+            }
+        });
     }
 
     fn header(&mut self, ui: &mut egui::Ui, folder: &Folder) {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            folder_mark(ui, 22.0, ACCENT_DIM);
-            ui.add_space(2.0);
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(last_component(&folder.path))
-                        .size(19.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.label(
-                    RichText::new(shellexpand(&folder.path))
-                        .size(10.0)
-                        .color(TEXT_FAINT),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let st = self.core.status.lk().clone();
-                if !st.is_empty() {
-                    ui.label(RichText::new(st).size(10.5).color(TEXT_FAINT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let more = icon_button(ui, Icon::More, "More for this folder");
+                menu(&more, |ui| self.folder_menu(ui, folder));
+                let mut on = folder.enabled;
+                if switch(ui, &mut on, "Watch this folder") {
+                    let mut store = self.core.store.lk();
+                    if let Some(f) = store.folders.iter_mut().find(|f| f.id == folder.id) {
+                        f.enabled = on;
+                    }
                 }
+                ui.label(text(if on { "On" } else { "Off" }, 13.0, c().dim));
+                ui.add_space(8.0);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(title(folder.name())).truncate());
+                });
+            });
+        });
+        let status = self.core.status.lk().clone();
+        ui.add_space(-6.0);
+        ui.horizontal(|ui| {
+            let w = ui.available_width();
+            ui.add(egui::Label::new(text(tilde(&folder.path), 12.0, c().faint)).truncate());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if w > 300.0 {
+                    ui.add(egui::Label::new(text(status, 12.0, c().faint)).truncate());
+                }
+            });
+        });
+        if let Some(why) = self.core.problems.lk().get(&folder.id).cloned() {
+            ui.add_space(6.0);
+            banner(ui, &[why], true);
+        }
+        ui.add_space(8.0);
+
+        let count = self.core.store.lk().rules_for(&folder.id).len();
+        // first, so the mark under the open tab covers it
+        ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top() + 33.0, Stroke::new(1.0, c().line));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            let failures = self.core.failures.load(Ordering::SeqCst);
+            for (tab, label, n, bad) in [
+                (Tab::Rules, "Rules", count, false),
+                (Tab::Preview, "Dry run", self.preview.len(), false),
+                (Tab::History, "History", failures, true),
+            ] {
+                if tab_button(ui, label, n, bad, self.tab == tab).clicked() {
+                    self.tab = tab;
+                }
+            }
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, Kind::Primary, Some(Icon::Plus), "New rule").clicked() {
+                    self.start_new_rule(&folder.id);
+                }
+                ui.add_enabled_ui(!self.core.busy.load(Ordering::SeqCst), |ui| {
+                    let tip = "Apply the rules to everything that is in the folder now";
+                    if button(ui, Kind::Plain, Some(Icon::Play), "Run now").on_hover_text(tip).clicked() {
+                        crate::watcher::run_now(&self.core, Some(folder.id.clone()), false);
+                    }
+                });
             });
         });
         ui.add_space(12.0);
-
-        let rule_count = self
-            .core
-            .store
-            .lk()
-            .rules
-            .iter()
-            .filter(|r| r.folder_id == folder.id)
-            .count();
-
-        ui.horizontal(|ui| {
-            // segmented tabs
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .corner_radius(9.0)
-                .inner_margin(egui::Margin::same(3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for (t, label, count) in [
-                            (Tab::Rules, "Rules", Some(rule_count)),
-                            (Tab::Preview, "Preview", None),
-                            (Tab::History, "History", None),
-                        ] {
-                            let sel = self.tab == t;
-                            let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .size(12.0)
-                                    .color(if sel { TEXT } else { TEXT_DIM }),
-                            )
-                            .fill(if sel { BG_CARD_HI } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::NONE)
-                            .corner_radius(7.0)
-                            .min_size(egui::vec2(92.0, 24.0));
-                            let r = ui.add(btn);
-                            if let Some(n) = count {
-                                let pos = r.rect.right_center() - egui::vec2(9.0, 0.0);
-                                ui.painter().text(
-                                    pos,
-                                    Align2::RIGHT_CENTER,
-                                    n.to_string(),
-                                    FontId::proportional(9.5),
-                                    TEXT_FAINT,
-                                );
-                            }
-                            if r.clicked() {
-                                self.tab = t;
-                            }
-                        }
-                    });
-                });
-            ui.add_space(8.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary(ui, "Dry run", 84.0).clicked() {
-                    self.tab = Tab::Preview;
-                    crate::watcher::run_now(&self.core, Some(folder.id.clone()), true);
-                }
-                if secondary(ui, "Run now", 84.0).clicked() {
-                    crate::watcher::run_now(&self.core, Some(folder.id.clone()), false);
-                }
-                if primary(ui, "+  New rule", 104.0).clicked() {
-                    self.start_new_rule(&folder.id);
-                }
-            });
-        });
-        ui.add_space(10.0);
-    }
-
-    fn start_new_rule(&mut self, folder_id: &str) {
-        let mut rule = Rule::new(folder_id, 0);
-        rule.name = "New rule".into();
-        rule.recursion_depth = u32::MAX;
-        self.editing = Some(rule);
-        self.editing_is_new = true;
-        self.validation.clear();
-        self.tab = Tab::Rules;
-    }
-
-    fn cancel_editor(&mut self) {
-        self.editing = None;
-        self.editing_is_new = false;
-        self.validation.clear();
-    }
-
-    fn pick_folder(&mut self) {
-        let Some(path) = pick_folder_dialog() else {
-            return;
-        };
-        let path = path.trim_end_matches('/').to_string();
-        let duplicate = {
-            let store = self.core.store.lk();
-            store
-                .folders
-                .iter()
-                .any(|f| shellexpand(&f.path) == path)
-        };
-        if duplicate {
-            self.toast("That folder is already watched");
-            return;
-        }
-        let id = {
-            let mut store = self.core.store.lk();
-            let priority = store.folders.len() as u64;
-            let id = new_id();
-            store.folders.push(Folder {
-                id: id.clone(),
-                path: path.clone(),
-                enabled: true,
-                priority,
-                created_at: now_secs(),
-            });
-            id
-        };
-        // the watcher treats everything already in a new folder as known, so adding one
-        // never re-processes the files that were already there
-        self.selected_folder = Some(id);
-        self.autosave(true);
-        self.toast(format!("Watching {}", last_component(&path)));
     }
 
     // ---------- rules ----------
 
-    fn show_rules(&mut self, ui: &mut egui::Ui, folder_id: &str) {
-        let rules: Vec<Rule> = {
-            let store = self.core.store.lk();
-            let mut v: Vec<Rule> = store
-                .rules
-                .iter()
-                .filter(|r| r.folder_id == folder_id)
-                .cloned()
-                .collect();
-            v.sort_by_key(|r| (r.priority, r.created_at));
-            v
-        };
-        if rules.is_empty() {
-            empty_state(
-                ui,
-                "No rules yet",
-                "A rule has conditions (which files) and actions (what happens). Press New rule to start.",
-            );
-            return;
-        }
-        let mut intent = RuleIntent::default();
-        egui::ScrollArea::vertical()
-            .id_salt("rules_scroll")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show(ui, |ui| {
-                ui.add_space(2.0);
-                for (i, rule) in rules.iter().enumerate() {
-                    let runs = self.runs_for(&rule.id, 30);
-                    let editing_this = self
-                        .editing
-                        .as_ref()
-                        .map(|e| e.id == rule.id)
-                        .unwrap_or(false);
-                    let collapsed = self.collapsed_rules.contains(&rule.id);
-                    let drop_resp =
-                        rule_card(ui, rule, runs, collapsed, editing_this, i, &mut intent);
-                    let _ = drop_resp;
-                    ui.add_space(8.0);
-                }
-                ui.add_space(14.0);
-            });
-        self.apply_intent(intent, folder_id);
+    fn start_new_rule(&mut self, folder_id: &str) {
+        let mut rule = Rule::new(folder_id, 0);
+        rule.name = String::new();
+        rule.recursion_depth = u32::MAX;
+        self.open_editor(rule, true);
     }
 
-    fn apply_intent(&mut self, intent: RuleIntent, folder_id: &str) {
-        if let Some(id) = intent.collapse {
-            if !self.collapsed_rules.remove(&id) {
-                self.collapsed_rules.insert(id);
-            }
+    fn open_editor(&mut self, rule: Rule, new: bool) {
+        self.unedited = serde_json::to_string(&rule).unwrap_or_default();
+        self.editing = Some(rule);
+        self.editing_is_new = new;
+        self.focus_name = new;
+        self.validation.clear();
+        self.tab = Tab::Rules;
+    }
+
+    fn show_rules(&mut self, ui: &mut egui::Ui, folder: &Folder) {
+        let (rules, runs) = {
+            let store = self.core.store.lk();
+            let rules: Vec<Rule> = store.rules_for(&folder.id).into_iter().cloned().collect();
+            let cutoff = now_secs().saturating_sub(30 * 86_400);
+            let recent = |r: &Rule| {
+                let hits = store.history.iter().filter(|h| h.rule_id.as_ref() == Some(&r.id) && h.created_at >= cutoff);
+                hits.count()
+            };
+            let runs: Vec<usize> = rules.iter().map(recent).collect();
+            (rules, runs)
+        };
+        if rules.is_empty() {
+            let body = "A rule says which files it wants and what happens to them, \
+                        like \u{201c}every PDF from my bank goes to Statements\u{201d}.";
+            empty_state(ui, "No rules for this folder yet", body, |ui| {
+                if button(ui, Kind::Primary, Some(Icon::Plus), "New rule").clicked() {
+                    self.start_new_rule(&folder.id);
+                }
+            });
+            return;
         }
-        if let Some((id, on)) = intent.toggle {
-            if let Some(r) = self
-                .core
-                .store
-                .lk()
-                .rules
-                .iter_mut()
-                .find(|r| r.id == id)
-            {
-                r.enabled = on;
+        let mut intent = None;
+        egui::ScrollArea::vertical().id_salt("rules").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            stream_end(ui, "New files come in here and meet the rules from top to bottom", true);
+            for (i, rule) in rules.iter().enumerate() {
+                rule_row(ui, rule, runs[i], i, rules.len(), &mut intent);
             }
+            stream_end(ui, "Whatever is left stays where it is", false);
+            ui.add_space(20.0);
+        });
+        if let Some(intent) = intent {
+            self.apply_intent(intent, &folder.id);
         }
-        if let Some(id) = intent.edit {
-            if let Some(rule) = self
-                .core
-                .store
-                .lk()
-                .rules
-                .iter()
-                .find(|r| r.id == id)
-                .cloned()
-            {
-                self.editing = Some(rule);
-                self.editing_is_new = false;
-                self.validation.clear();
+    }
+
+    fn apply_intent(&mut self, intent: Intent, folder_id: &str) {
+        let mut store = self.core.store.lk();
+        match intent {
+            Intent::Toggle(id, on) => {
+                store.rules.iter_mut().filter(|r| r.id == id).for_each(|r| r.enabled = on);
             }
-        }
-        if let Some(id) = intent.duplicate {
-            let mut store = self.core.store.lk();
-            if let Some(orig) = store.rules.iter().find(|r| r.id == id).cloned() {
-                let mut copy = orig;
+            Intent::Edit(id) => {
+                let rule = store.rules.iter().find(|r| r.id == id).cloned();
+                drop(store);
+                if let Some(rule) = rule {
+                    self.open_editor(rule, false);
+                }
+            }
+            Intent::Duplicate(id) => {
+                let Some(mut copy) = store.rules.iter().find(|r| r.id == id).cloned() else { return };
                 copy.id = new_id();
                 copy.name = format!("{} copy", copy.name);
                 copy.priority = store.next_rule_priority(folder_id);
                 copy.created_at = now_secs();
-                for c in copy.mandatory.iter_mut().chain(copy.optional.iter_mut()) {
-                    c.id = new_id();
-                }
-                for a in copy.actions.iter_mut() {
-                    a.id = new_id();
-                }
+                copy.mandatory.iter_mut().chain(copy.optional.iter_mut()).for_each(|c| c.id = new_id());
+                copy.actions.iter_mut().for_each(|a| a.id = new_id());
                 store.rules.push(copy);
             }
-        }
-        if let Some(id) = intent.delete {
-            let mut store = self.core.store.lk();
-            store.rules.retain(|r| r.id != id);
-            if self.editing.as_ref().map(|e| e.id == id).unwrap_or(false) {
-                self.editing = None;
+            Intent::Delete(id) => {
+                let Some(at) = store.rules.iter().position(|r| r.id == id) else { return };
+                let rule = store.rules.remove(at);
+                drop(store);
+                self.push_toast(format!("Deleted \u{201c}{}\u{201d}", rule.name), false, Some((None, vec![rule])));
             }
-        }
-        if let Some((src, target)) = intent.reorder {
-            let mut order: Vec<String> = {
-                let store = self.core.store.lk();
-                let mut v: Vec<&Rule> = store
-                    .rules
-                    .iter()
-                    .filter(|r| r.folder_id == folder_id)
-                    .collect();
-                v.sort_by_key(|r| (r.priority, r.created_at));
-                v.iter().map(|r| r.id.clone()).collect()
-            };
-            if let Some(from) = order.iter().position(|id| *id == src) {
-                let moved = order.remove(from);
-                let to = target.min(order.len());
-                order.insert(to, moved);
-                let mut store = self.core.store.lk();
-                for (i, id) in order.iter().enumerate() {
-                    if let Some(r) = store.rules.iter_mut().find(|r| &r.id == id) {
+            Intent::Move(id, gap) => {
+                let mut order: Vec<String> = store.rules_for(folder_id).iter().map(|r| r.id.clone()).collect();
+                let Some(from) = order.iter().position(|x| *x == id) else { return };
+                order.remove(from);
+                order.insert(if from < gap { gap - 1 } else { gap }.min(order.len()), id);
+                for r in &mut store.rules {
+                    if let Some(i) = order.iter().position(|x| *x == r.id) {
                         r.priority = i as u64;
                     }
                 }
@@ -1298,1692 +870,1080 @@ impl App {
         }
     }
 
-    // ---------- preview ----------
+    // ---------- dry run ----------
 
-    fn show_preview(&mut self, ui: &mut egui::Ui) {
-        let limit = self
-            .core
-            .store
-            .lk()
-            .settings
-            .preview_limit
-            .max(1);
+    fn show_preview(&mut self, ui: &mut egui::Ui, folder: &Folder) {
         if self.preview.is_empty() {
-            empty_state(
-                ui,
-                "Nothing to preview yet",
-                "Press Dry run to see which files would match, without touching anything.",
-            );
+            let body = "It lists every file your rules would act on and what would happen to it. Nothing is touched.";
+            empty_state(ui, "See what would happen first", body, |ui| {
+                if button(ui, Kind::Plain, Some(Icon::Search), "Start a dry run").clicked() {
+                    crate::watcher::run_now(&self.core, Some(folder.id.clone()), true);
+                }
+            });
             return;
         }
-        let shown = self.preview.len().min(limit);
-        ui.label(
-            RichText::new(format!(
-                "{} scanned · {} match{} shown",
-                self.preview_scanned,
-                shown,
-                if shown == 1 { "" } else { "es" }
-            ))
-            .size(10.5)
-            .color(TEXT_FAINT),
-        );
+        let n = self.preview.len();
+        let mut line = format!("{} of {} files would be touched. Nothing has changed yet.", n, self.preview_scanned);
+        if self.preview_truncated {
+            line = format!("Showing the first {} matches. You can raise that limit in Settings.", n);
+        }
+        ui.horizontal(|ui| {
+            ui.label(text(line, 13.0, c().dim));
+            ui.add_space(8.0);
+            if button(ui, Kind::Quiet, Some(Icon::Search), "Run again").clicked() {
+                crate::watcher::run_now(&self.core, Some(folder.id.clone()), true);
+            }
+        });
         ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .id_salt("preview_scroll")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show(ui, |ui| {
-                for r in self.preview.iter().take(shown) {
-                    let (label, color) = match r.outcome.status() {
-                        "would_run" => ("WOULD RUN", OK),
-                        "would_skip" => ("WOULD SKIP", TEXT_DIM),
-                        "needs_confirmation" => ("NEEDS OK", WARN),
-                        "blocked_by_conflict" => ("CONFLICT", BAD),
-                        "failed" => ("FAILED", BAD),
-                        _ => ("SKIP", TEXT_DIM),
-                    };
-                    egui::Frame::NONE
-                        .fill(BG_CARD)
-                        .corner_radius(9.0)
-                        .inner_margin(egui::Margin::symmetric(11, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                status_dot(ui, color, 3.5);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(&r.path)
-                                            .size(12.0)
-                                            .monospace()
-                                            .color(TEXT),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        soft_pill(ui, &r.rule_name);
-                                        ui.label(
-                                            RichText::new(label).size(9.5).strong().color(color),
-                                        );
-                                    });
-                                    for (cond, matched) in &r.condition_preview {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} {}",
-                                                if *matched { "✓" } else { "✕" },
-                                                cond
-                                            ))
-                                            .size(10.5)
-                                            .color(if *matched { TEXT_DIM } else { TEXT_FAINT }),
-                                        );
-                                    }
-                                    for a in &r.action_summary {
-                                        ui.label(
-                                            RichText::new(format!("→ {}", a))
-                                                .size(10.5)
-                                                .color(ACCENT_TEXT),
-                                        );
-                                    }
+        egui::ScrollArea::vertical().id_salt("preview").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 16.0;
+            for r in &self.preview {
+                let (label, glyph, ink) = match r.outcome.status() {
+                    "would_run" => ("Would run", Icon::Check, c().accent_text),
+                    "needs_confirmation" => ("Needs confirmation", Icon::Warn, c().warn),
+                    "blocked_by_conflict" => ("Name already taken", Icon::Warn, c().bad),
+                    "failed" => ("Would fail", Icon::Warn, c().bad),
+                    _ => ("Would be skipped", Icon::Close, c().faint),
+                };
+                ui.add_space(4.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(2.0);
+                    icon_ui(ui, glyph, 15.0, ink);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(text(label, 12.0, ink));
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let name = bold(file_name(&r.path), 13.0, c().text);
+                                    ui.add(egui::Label::new(name).truncate()).on_hover_text(&r.path);
                                 });
                             });
                         });
-                    ui.add_space(5.0);
-                }
-                if self.preview_truncated {
-                    ui.label(
-                        RichText::new(format!(
-                            "Stopped at the preview limit ({}). Raise it in Settings or narrow the rule.",
-                            limit
-                        ))
-                        .size(10.5)
-                        .color(WARN),
-                    );
-                }
-            });
+                        let what = r.action_summary.join(", then ");
+                        ui.label(text(format!("{}: {}", r.rule_name, tilde_all(&what)), 13.0, c().dim));
+                        for (cond, matched) in &r.condition_preview {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (g, ink) = if *matched { (Icon::Check, c().accent_text) } else { (Icon::Close, c().faint) };
+                                icon_ui(ui, g, 10.0, ink);
+                                let cond = cond.trim_start_matches("MUST ").trim_start_matches("ANY ");
+                                ui.label(text(cond, 12.0, c().faint));
+                            });
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                hairline(ui);
+            }
+            ui.add_space(20.0);
+        });
     }
 
     // ---------- history ----------
 
-    fn show_history(&mut self, ui: &mut egui::Ui, folder_id: &str) {
-        let entries: Vec<HistoryEntry> = {
-            let store = self.core.store.lk();
-            let rule_ids: HashSet<String> = store
-                .rules
-                .iter()
-                .filter(|r| r.folder_id == folder_id)
-                .map(|r| r.id.clone())
-                .collect();
-            let mut h: Vec<HistoryEntry> = store
-                .history
-                .iter()
-                .filter(|e| {
-                    e.rule_id
-                        .as_ref()
-                        .map(|id| rule_ids.contains(id))
-                        .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
-            h.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-            h
-        };
-        if entries.is_empty() {
-            empty_state(
-                ui,
-                "No activity yet",
-                "Every file your rules touch lands here, with Undo when the action is reversible.",
-            );
-            return;
+    fn show_history(&mut self, ui: &mut egui::Ui, folder: &Folder) {
+        // the user is looking at them now
+        if self.core.failures.swap(0, Ordering::SeqCst) > 0 {
+            ui.ctx().request_repaint();
         }
-        ui.horizontal_wrapped(|ui| {
-            let mut stats: Vec<(String, usize, usize)> = vec![];
-            for e in &entries {
-                let slot = match stats.iter_mut().find(|s| s.0 == e.rule_name) {
-                    Some(s) => s,
-                    None => {
-                        stats.push((e.rule_name.clone(), 0, 0));
-                        stats.last_mut().unwrap()
+        let mut undo = None;
+        let mut reveal = None;
+        let empty = {
+            let store = self.core.store.lk();
+            let root = format!("{}/", shellexpand(&folder.path));
+            let here = |h: &&HistoryEntry| match store.rules.iter().find(|r| Some(&r.id) == h.rule_id.as_ref()) {
+                Some(rule) => rule.folder_id == folder.id,
+                None => h.original_path.starts_with(&root), // its rule was deleted since
+            };
+            let rows: Vec<&HistoryEntry> = store.history.iter().rev().filter(here).collect();
+            let list = egui::ScrollArea::vertical().id_salt("history").auto_shrink([false, false]);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if !rows.is_empty() {
+                // only the rows in view are drawn, so thousands of entries cost nothing
+                list.show_rows(ui, 46.0, rows.len(), |ui, range| {
+                    for h in &rows[range] {
+                        let (row, undone) = history_row(ui, h);
+                        if undone {
+                            undo = Some(h.id.clone());
+                        } else if row.clicked() {
+                            reveal = Some(h.id.clone());
+                        }
                     }
-                };
-                if e.status == "failed" {
-                    slot.2 += 1;
-                } else {
-                    slot.1 += 1;
-                }
+                });
             }
-            for (name, ok, fail) in stats {
-                let text = if fail > 0 {
-                    format!("{}  {} ok · {} failed", name, ok, fail)
-                } else {
-                    format!("{}  {} ok", name, ok)
-                };
-                soft_pill(ui, &text);
-            }
-        });
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .id_salt("history_scroll")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .show(ui, |ui| {
-                for e in &entries {
-                    let (color, label) = match e.status.as_str() {
-                        "applied" => (OK, "APPLIED"),
-                        "undone" => (ACCENT, "UNDONE"),
-                        "failed" => (BAD, "FAILED"),
-                        "skipped" => (TEXT_FAINT, "SKIPPED"),
-                        "needs_confirmation" => (WARN, "NEEDS OK"),
-                        _ => (TEXT_FAINT, "?"),
-                    };
-                    egui::Frame::NONE
-                        .fill(BG_CARD)
-                        .corner_radius(9.0)
-                        .inner_margin(egui::Margin::symmetric(11, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                status_dot(ui, color, 3.5);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(shorten_middle(&e.original_path, 78))
-                                            .size(11.5)
-                                            .monospace()
-                                            .color(TEXT),
-                                    );
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label(
-                                            RichText::new(&e.rule_name)
-                                                .size(10.5)
-                                                .color(ACCENT_TEXT),
-                                        );
-                                        ui.label(
-                                            RichText::new(label).size(9.5).strong().color(color),
-                                        );
-                                        ui.label(
-                                            RichText::new(human_time(e.created_at))
-                                                .size(9.5)
-                                                .color(TEXT_FAINT),
-                                        );
-                                        if let Some(m) = &e.message {
-                                            ui.label(
-                                                RichText::new(shorten_tail(m, 60))
-                                                    .size(9.5)
-                                                    .color(TEXT_FAINT),
-                                            );
-                                        }
-                                    });
-                                });
-                                // a failed rule can still have moved the file first
-                                if matches!(e.status.as_str(), "applied" | "failed") && e.reversible {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ghost(ui, "Undo").clicked() {
-                                                crate::watcher::undo(&self.core, e.id.clone());
-                                            }
-                                        },
-                                    );
-                                }
-                            });
-                        });
-                    ui.add_space(5.0);
-                }
-            });
+            rows.is_empty()
+        };
+        if empty {
+            let body = "Every file a rule touches is listed here, and most actions can be undone.";
+            empty_state(ui, "Nothing has happened in this folder yet", body, |_| {});
+        }
+        undo.inspect(|id: &String| crate::watcher::undo(&self.core, id.clone()));
+        if let Some(id) = reveal {
+            self.reveal_entry(&id);
+        }
     }
 
     // ---------- settings ----------
 
     fn show_settings(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Settings").size(19.0).strong().color(TEXT));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if secondary(ui, "Done", 74.0).clicked() {
+            ui.label(title("Settings"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if button(ui, Kind::Plain, None, "Done").clicked() {
                     self.settings_open = false;
                 }
             });
         });
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("Changes apply immediately and are saved automatically.")
-                .size(10.5)
-                .color(TEXT_FAINT),
-        );
-        ui.add_space(10.0);
+        let (mut watch, mut launch, mut dock) = (None, None, None);
+        egui::ScrollArea::vertical().id_salt("settings").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(620.0);
+            let mut store = self.core.store.lk();
+            let s = &mut store.settings;
 
-        egui::ScrollArea::vertical()
-            .id_salt("settings_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let mut store = self.core.store.lk();
-                let mut launch_change: Option<bool> = None;
-                let mut dock_change: Option<bool> = None;
-                let s = &mut store.settings;
-
-                setting_card(ui, "Watching", |ui| {
-                    setting_row(
-                        ui,
-                        "Watch folders automatically",
-                        "Off means rules only run when you press Run now.",
-                        |ui| {
-                            let mut on = !s.watching_paused;
-                            if switch_ui(ui, &mut on) {
-                                s.watching_paused = !on;
-                            }
-                        },
-                    );
-                    setting_row(
-                        ui,
-                        "Settle time",
-                        "How long a file must sit still before rules look at it.",
-                        |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut s.settle_interval_secs)
-                                    .speed(0.1)
-                                    .range(0.2..=60.0)
-                                    .suffix(" s"),
-                            );
-                        },
-                    );
-                    setting_row(
-                        ui,
-                        "Notify me",
-                        "Post a macOS notification when automatic rules process files.",
-                        |ui| {
-                            let mut on = s.notifications;
-                            if switch_ui(ui, &mut on) {
-                                s.notifications = on;
-                            }
-                        },
-                    );
-                });
-                ui.add_space(10.0);
-
-                setting_card(ui, "History & preview", |ui| {
-                    setting_row(
-                        ui,
-                        "Keep history for",
-                        "Older entries are pruned automatically.",
-                        |ui| {
-                            ui.add(
-                                egui::DragValue::new(&mut s.history_max_days)
-                                    .range(30..=365)
-                                    .suffix(" days"),
-                            );
-                        },
-                    );
-                    setting_row(
-                        ui,
-                        "Preview match limit",
-                        "Dry run stops after this many matches.",
-                        |ui| {
-                            ui.add(egui::DragValue::new(&mut s.preview_limit).range(10..=5000));
-                        },
-                    );
-                });
-                ui.add_space(10.0);
-
-                setting_card(ui, "App", |ui| {
-                    setting_row(
-                        ui,
-                        "Launch at login",
-                        "Adds a LaunchAgent so Riverrun starts in the background.",
-                        |ui| {
-                            let mut on = s.launch_at_login;
-                            if switch_ui(ui, &mut on) {
-                                launch_change = Some(on);
-                            }
-                        },
-                    );
-                    setting_row(
-                        ui,
-                        "Show Dock icon",
-                        "Turn it off to live in the menu bar only.",
-                        |ui| {
-                            let mut on = s.show_dock_icon;
-                            if switch_ui(ui, &mut on) {
-                                dock_change = Some(on);
-                            }
-                        },
-                    );
-                });
-                ui.add_space(10.0);
-
-                // custom tags
-                let mut tags: Vec<String> = store.custom_tags.iter().map(|t| t.name.clone()).collect();
-                let mut add_tag = false;
-                setting_card(ui, "Custom tags", |ui| {
-                    ui.label(
-                        RichText::new("Saved tag names you can pick from in Add tag actions.")
-                            .size(10.5)
-                            .color(TEXT_FAINT),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let mut remove: Option<String> = None;
-                        for t in &tags {
-                            let r = ui.add(
-                                egui::Button::new(
-                                    RichText::new(format!("{}  ×", t)).size(11.5).color(TEXT),
-                                )
-                                .fill(BG_CARD_HI)
-                                .corner_radius(6.0)
-                                .min_size(egui::vec2(0.0, 22.0)),
-                            );
-                            if r.on_hover_text("Remove").clicked() {
-                                remove = Some(t.clone());
-                            }
-                        }
-                        if let Some(t) = remove {
-                            tags.retain(|x| x != &t);
-                        }
-                        let r = ui.add(
-                            egui::Button::new(RichText::new("+ tag").size(11.5).color(ACCENT_TEXT))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::new(1.0, BORDER))
-                                .corner_radius(6.0)
-                                .min_size(egui::vec2(0.0, 22.0)),
-                        );
-                        if r.clicked() {
-                            add_tag = true;
-                        }
-                    });
-                });
-                store.custom_tags = tags.into_iter().map(|name| CustomTag { name }).collect();
-                ui.add_space(16.0);
-
-                drop(store);
-
-                if add_tag {
-                    let existing: Vec<String> =
-                        self.core.store.lk().custom_tags.iter().map(|t| t.name.clone()).collect();
-                    if let Some(name) = prompt_text("New tag name", &existing) {
-                        self.core.store.lk().custom_tags.push(CustomTag { name });
-                    }
+            section(ui, "Watching");
+            setting(ui, "Watch folders automatically", "When this is off, rules only run when you press Run now.", |ui| {
+                let mut on = !s.watching_paused;
+                if switch(ui, &mut on, "Watch folders automatically") {
+                    watch = Some(on);
                 }
-                if let Some(on) = dock_change {
-                    self.core.store.lk().settings.show_dock_icon = on;
-                    crate::set_dock_icon_visible(on);
+            });
+            setting(ui, "Settle time", "How long a file has to stay unchanged before rules may touch it.", |ui| {
+                ui.add(egui::DragValue::new(&mut s.settle_interval_secs).speed(0.1).range(0.2..=60.0).suffix(" s"));
+            });
+            setting(ui, "Notifications", "Tell me when rules handled files on their own, or when a folder can't be watched.", |ui| {
+                switch(ui, &mut s.notifications, "Notifications");
+            });
+
+            section(ui, "History and dry runs");
+            setting(ui, "Keep history for", "Older entries can no longer be undone.", |ui| {
+                ui.add(egui::DragValue::new(&mut s.history_max_days).range(30..=365).suffix(" days"));
+            });
+            setting(ui, "Dry run limit", "The list stops after this many matches.", |ui| {
+                ui.add(egui::DragValue::new(&mut s.preview_limit).range(10..=5000).suffix(" files"));
+            });
+
+            section(ui, "Riverrun");
+            setting(ui, "Open at login", "Starts in the menu bar, without a window.", |ui| {
+                let mut on = s.launch_at_login;
+                if switch(ui, &mut on, "Open at login") {
+                    launch = Some(on);
                 }
-                if let Some(on) = launch_change {
-                    match crate::set_launch_at_login(on) {
-                        Ok(()) => {
-                            self.core.store.lk().settings.launch_at_login = on;
-                            self.toast(if on {
-                                "Riverrun will start at login"
-                            } else {
-                                "Launch at login turned off"
-                            });
-                        }
-                        Err(e) => {
-                            self.core.store.lk().settings.launch_at_login = false;
-                            let _ = crate::set_launch_at_login(false);
-                            self.toast_err(format!("Launch at login failed: {}", e));
-                        }
+            });
+            setting(ui, "Show in the Dock", "While this window is open. The menu bar icon is always there.", |ui| {
+                if switch(ui, &mut s.show_dock_icon, "Show in the Dock") {
+                    dock = Some(s.show_dock_icon);
+                }
+            });
+
+            section(ui, "Saved tags");
+            ui.label(text("Offered as shortcuts in tag actions.", 12.0, c().dim));
+            ui.add_space(4.0);
+            let mut remove = None;
+            ui.horizontal_wrapped(|ui| {
+                for (i, t) in store.custom_tags.iter().enumerate() {
+                    if button(ui, Kind::Plain, Some(Icon::Close), &t.name).on_hover_text("Remove this tag").clicked() {
+                        remove = Some(i);
                     }
                 }
             });
+            remove.inspect(|&i| drop(store.custom_tags.remove(i)));
+            ui.horizontal(|ui| {
+                let resp = field(ui, &mut self.new_tag, "New tag", 180.0);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let add = button(ui, Kind::Plain, None, "Add").clicked();
+                let name = self.new_tag.trim().to_string();
+                if (enter || add) && !name.is_empty() {
+                    if !store.custom_tags.iter().any(|t| t.name.eq_ignore_ascii_case(&name)) {
+                        store.custom_tags.push(CustomTag { name });
+                    }
+                    self.new_tag.clear();
+                }
+            });
+            drop(store);
+
+            ui.add_space(26.0);
+            ui.horizontal(|ui| {
+                self.mark(ui, 26.0);
+                ui.label(text(concat!("Riverrun ", env!("CARGO_PKG_VERSION")), 12.0, c().faint));
+            });
+            ui.add_space(24.0);
+        });
+        if let Some(on) = watch {
+            self.set_watching(on);
+        }
+        if let Some(on) = dock {
+            crate::set_dock_icon_visible(on);
+        }
+        if let Some(on) = launch {
+            match crate::set_launch_at_login(on) {
+                Ok(()) => self.core.store.lk().settings.launch_at_login = on,
+                Err(e) => {
+                    let _ = crate::set_launch_at_login(false);
+                    self.core.store.lk().settings.launch_at_login = false;
+                    self.toast_err(format!("Could not change the login item: {}", e));
+                }
+            }
+        }
     }
 
     // ---------- editor ----------
 
     fn show_editor(&mut self, ui: &mut egui::Ui) {
-        let Some(mut rule) = self.editing.clone() else {
-            return;
-        };
-        let mut save = false;
+        let Some(mut rule) = self.editing.take() else { return };
+        let mut save = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         let mut cancel = false;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(title(if self.editing_is_new { "New rule" } else { "Edit rule" }));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                save |= button(ui, Kind::Primary, None, "Save rule").clicked();
+                cancel = button(ui, Kind::Plain, None, "Cancel").clicked();
+            });
+        });
+        if !self.validation.is_empty() {
+            ui.add_space(4.0);
+            banner(ui, &self.validation, true);
+        }
+        ui.add_space(4.0);
 
-        egui::Panel::bottom("editor_footer")
-            .exact_size(60.0)
-            .frame(
-                egui::Frame::NONE
-                    .fill(BG_CARD)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if primary(ui, "Save rule", 104.0).clicked() {
-                        save = true;
+        let tags: Vec<String> = self.core.store.lk().custom_tags.iter().map(|t| t.name.clone()).collect();
+        egui::ScrollArea::vertical().id_salt("editor").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(780.0)); // a plain 780 would also widen it
+            ui.add_space(6.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
+                let name_w = ui.available_width() - 2.0 * 190.0 - 2.0 * 14.0 - 8.0;
+                labelled(ui, "Name", |ui| {
+                    let resp = field(ui, &mut rule.name, "Sort invoices", name_w);
+                    if std::mem::take(&mut self.focus_name) {
+                        resp.request_focus();
                     }
-                    if secondary(ui, "Cancel", 84.0).clicked() {
-                        cancel = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ghost(ui, "×").clicked() {
-                            cancel = true;
+                });
+                labelled(ui, "Look in", |ui| {
+                    let current = scope_label(rule.recursion_depth);
+                    combo(ui, "scope", &current, 190.0, |ui| {
+                        for n in [0, 1, 2, 3, 4, 5, u32::MAX] {
+                            ui.selectable_value(&mut rule.recursion_depth, n, scope_label(n));
+                        }
+                    });
+                });
+                labelled(ui, "Runs", |ui| {
+                    let label = |auto: bool| if auto { "Automatically" } else { "Only with Run now" };
+                    combo(ui, "auto", label(rule.auto_run), 190.0, |ui| {
+                        for auto in [true, false] {
+                            ui.selectable_value(&mut rule.auto_run, auto, label(auto));
                         }
                     });
                 });
             });
 
-        egui::ScrollArea::vertical()
-            .id_salt("editor_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(if self.editing_is_new {
-                                "New rule"
-                            } else {
-                                "Edit rule"
-                            })
-                            .size(15.0)
-                            .strong()
-                            .color(TEXT),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Every ALL condition must match. ANY conditions only need one of them.",
-                            )
-                                .size(10.0)
-                                .color(TEXT_FAINT),
-                        );
-                    });
-                });
-                ui.add_space(10.0);
+            let lead = "Without any condition, the rule takes every file.";
+            condition_group(ui, "If all of these are true", lead, &mut rule.mandatory, 0);
+            let lead = "Optional. Use this when one match out of several is enough.";
+            condition_group(ui, "and at least one of these", lead, &mut rule.optional, 1);
 
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - 16.0).max(200.0));
-                        ui.label(RichText::new("Name").size(10.5).color(TEXT_FAINT));
-                        field(ui, &mut rule.name, "e.g. Invoices to Archive", f32::INFINITY);
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new("Folder scope").size(10.5).color(TEXT_FAINT),
-                                );
-                                egui::ComboBox::from_id_salt("scope")
-                                    .selected_text(rule.scope_label())
-                                    .width(160.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut rule.recursion_depth,
-                                            0,
-                                            "Source folder only",
-                                        );
-                                        for n in 1..=5 {
-                                            ui.selectable_value(
-                                                &mut rule.recursion_depth,
-                                                n,
-                                                format!("{} subfolder level(s)", n),
-                                            );
-                                        }
-                                        ui.selectable_value(
-                                            &mut rule.recursion_depth,
-                                            u32::MAX,
-                                            "All subfolder levels",
-                                        );
-                                    });
-                            });
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("When").size(10.5).color(TEXT_FAINT));
-                                egui::ComboBox::from_id_salt("auto")
-                                    .selected_text(if rule.auto_run {
-                                        "Watch + Run now"
-                                    } else {
-                                        "Run now only"
-                                    })
-                                    .width(150.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut rule.auto_run,
-                                            true,
-                                            "Watch + Run now",
-                                        );
-                                        ui.selectable_value(
-                                            &mut rule.auto_run,
-                                            false,
-                                            "Run now only",
-                                        );
-                                    });
-                            });
-                        });
-                    });
-                });
-                ui.add_space(10.0);
-
-                // conditions
-                condition_group(ui, "All of", &mut rule.mandatory, ACCENT_DIM, true);
-                ui.add_space(6.0);
-                condition_group(ui, "Any of", &mut rule.optional, BORDER, false);
-                ui.add_space(8.0);
-
-                // actions
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("THEN").size(10.0).strong().color(TEXT_FAINT));
-                    ui.label(
-                        RichText::new("runs top to bottom for every matching file")
-                            .size(10.0)
-                            .color(TEXT_FAINT),
-                    );
-                });
-                ui.add_space(4.0);
-
-                let custom_tags: Vec<String> = self
-                    .core
-                    .store
-                    .lk()
-                    .custom_tags
-                    .iter()
-                    .map(|t| t.name.clone())
-                    .collect();
-                let mut remove_action: Option<usize> = None;
-                for (i, a) in rule.actions.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.vertical(|ui| {
-                            ui.set_width((ui.available_width() - 16.0).max(200.0));
-                            egui::Frame::NONE
-                                .fill(BG_SUNKEN)
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let mut kind = a.kind.clone();
-                                        let before = kind.clone();
-                                        egui::ComboBox::from_id_salt(("akind", i))
-                                            .selected_text(action_label(&kind))
-                                            .width(190.0)
-                                            .show_ui(ui, |ui| {
-                                                for k in ACTIONS {
-                                                    ui.selectable_value(
-                                                        &mut kind,
-                                                        k.to_string(),
-                                                        action_label(k),
-                                                    );
-                                                }
-                                            });
-                                        if kind != before {
-                                            a.kind = kind;
-                                            a.params = default_params(&a.kind);
-                                        }
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new("\u{00d7}")
-                                                                .size(12.0)
-                                                                .color(TEXT_DIM),
-                                                        )
-                                                        .fill(Color32::TRANSPARENT)
-                                                        .stroke(Stroke::new(1.0, BORDER))
-                                                        .corner_radius(6.0)
-                                                        .min_size(egui::vec2(24.0, 22.0)),
-                                                    )
-                                                    .on_hover_text("Remove this action")
-                                                    .clicked()
-                                                {
-                                                    remove_action = Some(i);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    for p in action_params(&a.kind) {
-                                        action_param_ui(ui, a, *p, i, &custom_tags);
-                                    }
-                                    if a.kind == "delete" {
-                                        ui.label(
-                                            RichText::new(
-                                                "Permanent. There is no undo for this action.",
-                                            )
-                                            .size(10.0)
-                                            .color(BAD),
-                                        );
-                                    }
-                                });
-                        });
-                    });
-                    ui.add_space(4.0);
-                }
-                if let Some(i) = remove_action {
-                    rule.actions.remove(i);
-                    for (n, a) in rule.actions.iter_mut().enumerate() {
-                        a.position = n;
+            section(ui, "Then do this, in order");
+            let mut remove = None;
+            for (i, a) in rule.actions.iter_mut().enumerate() {
+                action_editor(ui, a, i, &tags, &mut remove);
+            }
+            if let Some(i) = remove {
+                rule.actions.remove(i);
+            }
+            let add = button(ui, Kind::Quiet, Some(Icon::Plus), "Add action");
+            egui::Popup::menu(&add).show(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for k in ACTIONS {
+                    if ui.selectable_label(false, action_label(k)).clicked() {
+                        let (id, kind, params) = (new_id(), k.to_string(), default_params(k));
+                        rule.actions.push(Action { id, kind, params, position: 0 });
+                        ui.close();
                     }
                 }
-                if rule.actions.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new("No actions yet")
-                                .size(11.0)
-                                .color(WARN),
-                        );
-                    });
-                }
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    let mut pick: Option<&'static str> = None;
-                    egui::ComboBox::from_id_salt("add_action")
-                        .selected_text("+ Add action")
-                        .width(190.0)
-                        .show_ui(ui, |ui| {
-                            for k in ACTIONS {
-                                if ui.selectable_label(false, action_label(k)).clicked() {
-                                    pick = Some(k);
-                                }
-                            }
-                        });
-                    if let Some(k) = pick {
-                        rule.actions.push(Action {
-                            id: new_id(),
-                            kind: k.to_string(),
-                            params: default_params(k),
-                            position: rule.actions.len(),
-                        });
-                    }
-                });
-
-                if !self.validation.is_empty() {
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(14.0);
-                        ui.vertical(|ui| {
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgb(48, 30, 26))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(96, 56, 44)))
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(360.0);
-                                    for v in &self.validation {
-                                        ui.label(
-                                            RichText::new(format!("! {}", v))
-                                                .size(11.0)
-                                                .color(WARN),
-                                        );
-                                    }
-                                });
-                        });
-                    });
-                }
-                ui.add_space(14.0);
             });
+            rule.actions.iter_mut().enumerate().for_each(|(n, a)| a.position = n);
+            ui.add_space(28.0);
+        });
 
+        if cancel {
+            return self.close_editor();
+        }
         if save {
+            if rule.name.trim().is_empty() {
+                rule.name = suggested_name(&rule);
+            }
             self.validation = engine::validate_rule(&rule);
             if self.validation.is_empty() {
                 {
                     let mut store = self.core.store.lk();
-                    match store.rules.iter_mut().find(|r| r.id == rule.id) {
-                        Some(existing) => *existing = rule.clone(),
+                    match store.rules.iter().position(|r| r.id == rule.id) {
+                        Some(i) => store.rules[i] = rule,
                         None => {
                             rule.priority = store.next_rule_priority(&rule.folder_id);
-                            store.rules.push(rule.clone());
+                            store.rules.push(rule);
                         }
                     }
                 }
-                self.editing = None;
-                self.editing_is_new = false;
-                self.validation.clear();
-                self.autosave(true);
-                self.toast(format!("Saved \u{201c}{}\u{201d}", rule.name));
-            } else {
-                // keep this frame's edits so nothing typed is lost
-                self.editing = Some(rule);
+                return self.autosave(true);
             }
-        } else if cancel {
-            self.cancel_editor();
-        } else {
-            self.editing = Some(rule);
         }
+        self.editing = Some(rule);
     }
-}
 
-// ---------- rule card (free fn: no self borrow inside drag source) ----------
+    // ---------- toasts ----------
 
-fn rule_card(
-    ui: &mut egui::Ui,
-    rule: &Rule,
-    runs: usize,
-    collapsed: bool,
-    editing_this: bool,
-    index: usize,
-    intent: &mut RuleIntent,
-) -> egui::Response {
-    let fill = if editing_this { BG_SELECTED } else { BG_CARD };
-    let stroke = if editing_this { ACCENT } else { BORDER_SOFT };
-    let mut grip_rect: Option<egui::Rect> = None;
-    let inner = egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(11.0)
-        .inner_margin(egui::Margin {
-            left: 12,
-            right: 10,
-            top: 9,
-            bottom: 11,
-        })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                grip_rect = Some(grip(ui));
-                let mut on = rule.enabled;
-                if switch_ui(ui, &mut on) {
-                    intent.toggle = Some((rule.id.clone(), on));
-                }
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&rule.name)
-                                .size(14.5)
-                                .strong()
-                                .color(if rule.enabled { TEXT } else { TEXT_DIM }),
-                        );
-                        if !rule.auto_run {
-                            soft_pill(ui, "run now only");
-                        }
-                        if rule.recursion_depth != 0 {
-                            soft_pill(ui, &rule.scope_label());
-                        }
-                    });
-                    let detail = if runs == 0 {
-                        "not run in the last 30 days".to_string()
-                    } else {
-                        format!("{} run{} in 30 days", runs, if runs == 1 { "" } else { "s" })
-                    };
-                    ui.label(RichText::new(detail).size(9.5).color(TEXT_FAINT));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ghost_danger(ui, "Delete").clicked() {
-                        intent.delete = Some(rule.id.clone());
-                    }
-                    if ghost(ui, "Duplicate").clicked() {
-                        intent.duplicate = Some(rule.id.clone());
-                    }
-                    if ghost(ui, "Edit").clicked() {
-                        intent.edit = Some(rule.id.clone());
-                    }
-                    let chev = if collapsed { "▸" } else { "▾" };
-                    if ghost(ui, chev).clicked() {
-                        intent.collapse = Some(rule.id.clone());
-                    }
-                });
-            });
-
-            if !collapsed {
-                ui.add_space(9.0);
-                let body_w = ui.available_width();
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| {
-                        ui.set_width((body_w - 24.0).max(160.0));
-                        if rule.mandatory.is_empty() && rule.optional.is_empty() {
-                            ui.label(
-                                RichText::new("Matches every file in scope")
-                                    .size(11.5)
-                                    .color(WARN),
-                            );
-                        }
-                        let many = rule.mandatory.len() + rule.optional.len() > 1;
-                        for (i, c) in rule.mandatory.iter().enumerate() {
-                            cond_line(
-                                ui,
-                                c,
-                                if i == 0 && many { Some("ALL") } else { None },
-                            );
-                        }
-                        if !rule.optional.is_empty() {
-                            if !rule.mandatory.is_empty() {
-                                ui.add_space(3.0);
-                            }
-                            for (i, c) in rule.optional.iter().enumerate() {
-                                cond_line(ui, c, if i == 0 { Some("ANY") } else { None });
-                            }
-                        }
-                        ui.add_space(6.0);
-                        if rule.actions.is_empty() {
-                            ui.label(
-                                RichText::new("No actions — this rule only reports matches")
-                                    .size(11.0)
-                                    .color(WARN),
-                            );
-                        }
-                        for (i, a) in rule.actions.iter().enumerate() {
-                            action_line(ui, a, i == 0);
-                        }
-                    });
-                });
-            }
-        });
-
-    let rect = inner.response.rect;
-    if let Some(gr) = grip_rect {
-        let drag = ui.interact(
-            gr.expand(3.0),
-            egui::Id::unique(("rule_grip", &rule.id)),
-            egui::Sense::drag(),
-        );
-        drag.dnd_set_drag_payload(rule.id.clone());
-        drag.on_hover_cursor(egui::CursorIcon::Grab);
-    }
-    if ui.rect_contains_pointer(rect) {
-        ui.painter()
-            .rect_stroke(rect, 11.0, Stroke::new(1.0, BORDER), StrokeKind::Inside);
-    }
-    if let Some(src) = inner.response.dnd_hover_payload::<String>() {
-        if *src != rule.id {
-            ui.painter().rect_stroke(
-                rect.expand(1.0),
-                12.0,
-                Stroke::new(1.5, ACCENT),
-                StrokeKind::Inside,
-            );
-        }
-    }
-    if let Some(src) = inner.response.dnd_release_payload::<String>() {
-        if *src != rule.id {
-            intent.reorder = Some(((*src).clone(), index));
-        }
-    }
-    inner.response
-}
-
-fn cond_line(ui: &mut egui::Ui, c: &Condition, tag: Option<&str>) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 16.0), egui::Sense::hover());
-        if let Some(t) = tag {
-            ui.painter().text(
-                rect.left_center(),
-                Align2::LEFT_CENTER,
-                t,
-                FontId::proportional(9.0),
-                TEXT_FAINT,
-            );
-        }
-        chip(ui, kind_label(&c.kind), ACCENT_DIM);
-        ui.label(
-            RichText::new(operator_label(&c.operator))
-                .size(11.5)
-                .color(TEXT_DIM),
-        );
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("\u{201c}{}\u{201d}", c.value))
-                    .size(11.5)
-                    .monospace()
-                    .color(TEXT),
-            )
-            .selectable(false),
-        );
-    });
-}
-
-fn action_line(ui: &mut egui::Ui, a: &Action, first: bool) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 16.0), egui::Sense::hover());
-        if first {
-            ui.painter().text(
-                rect.left_center(),
-                Align2::LEFT_CENTER,
-                "DO",
-                FontId::proportional(9.0),
-                TEXT_FAINT,
-            );
-        }
-        let (label, detail) = action_inline(a);
-        chip(ui, &label, Color32::from_rgb(46, 92, 60));
-        if !detail.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(detail)
-                        .size(11.5)
-                        .monospace()
-                        .color(Color32::from_rgb(200, 208, 218)),
-                )
-                .selectable(false)
-                .wrap(),
-            );
-        }
-    });
-}
-
-/// Chip text + detail for one action, without echoing the verb twice.
-fn action_inline(a: &Action) -> (String, String) {
-    let p = &a.params;
-    match a.kind.as_str() {
-        "move_to_folder" => (
-            "Move".into(),
-            p.get("destination").cloned().unwrap_or_default(),
-        ),
-        "copy_to_folder" => (
-            "Copy".into(),
-            p.get("destination").cloned().unwrap_or_default(),
-        ),
-        "move_to_trash" => ("Trash".into(), String::new()),
-        "delete" => ("Delete forever".into(), String::new()),
-        "rename" => (
-            "Rename".into(),
-            p.get("pattern").cloned().unwrap_or_default(),
-        ),
-        "add_tag" => ("Tag +".into(), p.get("tags").cloned().unwrap_or_default()),
-        "remove_tag" => ("Tag \u{2212}".into(), p.get("tags").cloned().unwrap_or_default()),
-        "set_color_label" => (
-            "Label".into(),
-            p.get("label").cloned().unwrap_or_default(),
-        ),
-        "run_script" => ("Script".into(), String::new()),
-        "run_shortcut" => (
-            "Shortcut".into(),
-            p.get("shortcut_name").cloned().unwrap_or_default(),
-        ),
-        "compress" => (
-            "Zip".into(),
-            {
-                let d = p.get("destination").cloned().unwrap_or_default();
-                if d.is_empty() {
-                    "next to source".to_string()
-                } else {
-                    d
-                }
-            },
-        ),
-        "uncompress" => ("Unzip".into(), "here".into()),
-        "import_to_library" => (
-            "Import".into(),
-            {
-                let lib = p
-                    .get("library_type")
-                    .cloned()
-                    .unwrap_or_else(|| "music".into());
-                let pl = p.get("target_playlist").cloned().unwrap_or_default();
-                if pl.is_empty() {
-                    lib
-                } else {
-                    format!("{} \u{00b7} {}", lib, pl)
-                }
-            },
-        ),
-        "open_application" => (
-            "Open".into(),
-            p.get("application_path").cloned().unwrap_or_default(),
-        ),
-        "pass_file_to_application" => (
-            "Pass to".into(),
-            p.get("application_path").cloned().unwrap_or_default(),
-        ),
-        _ => (action_label(&a.kind).to_string(), String::new()),
-    }
-}
-
-// ---------- editor widgets ----------
-
-fn condition_group(
-    ui: &mut egui::Ui,
-    title: &str,
-    list: &mut Vec<Condition>,
-    tone: Color32,
-    mandatory: bool,
-) {
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        ui.label(
-            RichText::new(title.to_uppercase())
-                .size(10.0)
-                .strong()
-                .color(if mandatory { ACCENT_TEXT } else { TEXT_FAINT }),
-        );
-        ui.label(
-            RichText::new(if mandatory {
-                "every one must match"
-            } else {
-                "optional \u{2014} if any are set, one must match"
-            })
-            .size(10.0)
-            .color(TEXT_FAINT),
-        );
-    });
-    ui.add_space(4.0);
-
-    let mut remove: Option<usize> = None;
-    for (i, c) in list.iter_mut().enumerate() {
-        ui.horizontal(|ui| {
-            ui.add_space(14.0);
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 16.0).max(200.0));
-                egui::Frame::NONE
-                    .fill(BG_SUNKEN)
-                    .stroke(Stroke::new(1.0, tone))
-                    .corner_radius(8.0)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let mut kind = c.kind.clone();
-                            let before = kind.clone();
-                            egui::ComboBox::from_id_salt(("ckind", mandatory, i))
-                                .selected_text(kind_label(&kind))
-                                .width(126.0)
-                                .show_ui(ui, |ui| {
-                                    for k in KINDS {
-                                        ui.selectable_value(&mut kind, k.to_string(), kind_label(k));
-                                    }
-                                });
-                            if kind != before {
-                                c.kind = kind;
-                                let allowed = allowed_operators(&c.kind);
-                                if !allowed.contains(&c.operator.as_str()) {
-                                    c.operator =
-                                        allowed.first().copied().unwrap_or("is").to_string();
-                                }
-                            }
-                            egui::ComboBox::from_id_salt(("cop", mandatory, i))
-                                .selected_text(operator_label(&c.operator))
-                                .width(126.0)
-                                .show_ui(ui, |ui| {
-                                    for o in allowed_operators(&c.kind) {
-                                        ui.selectable_value(
-                                            &mut c.operator,
-                                            o.to_string(),
-                                            operator_label(o),
-                                        );
-                                    }
-                                });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("\u{00d7}").size(12.0).color(TEXT_DIM),
-                                            )
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::new(1.0, BORDER))
-                                            .corner_radius(6.0)
-                                            .min_size(egui::vec2(24.0, 22.0)),
-                                        )
-                                        .on_hover_text("Remove this condition")
-                                        .clicked()
-                                    {
-                                        remove = Some(i);
-                                    }
-                                },
-                            );
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        self.toasts.retain(|t| t.until > now);
+        let Some(next) = self.toasts.iter().map(|t| t.until).min() else { return };
+        ctx.request_repaint_after(next - now);
+        let mut undo = None;
+        egui::Area::new(egui::Id::unique("toasts"))
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
+                    for (i, t) in self.toasts.iter().enumerate() {
+                        let p = c();
+                        let (fill, ink) = if t.bad { (p.bad_bg, p.bad) } else { (p.text, p.bg) };
+                        let frame = egui::Frame::NONE.fill(fill).corner_radius(8.0).shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 16,
+                            spread: 0,
+                            color: Color32::from_black_alpha(50),
                         });
-                        ui.add_space(2.0);
-                        condition_value_ui(ui, c, mandatory, i);
+                        frame.inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_max_width(420.0);
+                                ui.add(egui::Label::new(text(&t.text, 13.0, ink)).wrap());
+                                if t.removed.is_some() {
+                                    ui.add_space(6.0);
+                                    let label = bold("Undo", 13.0, ink).underline();
+                                    if ui.add(egui::Label::new(label).sense(Sense::click())).clicked() {
+                                        undo = Some(i);
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            });
+        if let Some((folder, rules)) = undo.and_then(|i| self.toasts.remove(i).removed) {
+            let mut store = self.core.store.lk();
+            let id = folder.as_ref().map(|f| f.id.clone());
+            store.folders.extend(folder);
+            store.rules.extend(rules);
+            drop(store);
+            if let Some(id) = id {
+                self.go_to_folder(&id);
+            }
+            self.autosave(true);
+        }
+    }
+}
+
+// ---------- pieces of the lists ----------
+
+fn folder_row(ui: &mut egui::Ui, f: &Folder, rules: usize, selected: bool, problem: Option<&String>) -> egui::Response {
+    let p = c();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
+    if selected || resp.hovered() || resp.has_focus() {
+        let fill = if selected { p.selected } else { p.line };
+        ui.painter().rect_filled(rect, 7.0, fill);
+    }
+    let name = f.name();
+    let ink = if f.enabled { p.text } else { p.faint };
+    let glyph = match problem {
+        Some(_) => (Icon::Warn, p.bad),
+        None => (Icon::Folder, if selected { p.accent_text } else { p.faint }),
+    };
+    icon(ui.painter(), glyph.0, egui::pos2(rect.left() + 18.0, rect.center().y), 17.0, glyph.1);
+    let right = rect.right() - 10.0;
+    let count = ui.painter().layout_no_wrap(rules.to_string(), FontId::proportional(12.0), p.faint);
+    let left = rect.left() + 36.0;
+    let width = right - left;
+    let (title, sub) = (rect.top() + 15.0, rect.top() + 32.0);
+    let count_w = count.size().x;
+    put(ui, count, right - count_w, title);
+    let font = if selected { semibold(13.0) } else { FontId::proportional(13.0) };
+    put(ui, one_line(ui, &name, font, ink, width - count_w - 8.0), left, title);
+    let path = tilde(&f.path);
+    let (line, ink) = match problem {
+        Some(why) => (why.as_str(), p.bad),
+        None if !f.enabled => ("Off", p.faint),
+        None => (path.as_str(), p.faint),
+    };
+    put(ui, one_line(ui, line, FontId::proportional(11.0), ink, width), left, sub);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
+    resp.on_hover_text(problem.cloned().unwrap_or_else(|| shellexpand(&f.path)))
+}
+
+fn tab_button(ui: &mut egui::Ui, label: &str, n: usize, bad: bool, selected: bool) -> egui::Response {
+    let p = c();
+    let font = if selected { semibold(13.0) } else { FontId::proportional(13.0) };
+    let name = ui.painter().layout_no_wrap(label.into(), font, Color32::PLACEHOLDER);
+    let count = if n == 0 { String::new() } else { n.to_string() };
+    let count = ui.painter().layout_no_wrap(count, FontId::proportional(12.0), if bad { p.bad } else { p.faint });
+    let gap = if n == 0 { 0.0 } else { 6.0 };
+    let width = name.size().x + gap + count.size().x;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), Sense::click());
+    let ink = if selected || resp.hovered() || resp.has_focus() { p.text } else { p.dim };
+    let name_w = name.size().x;
+    let at = egui::pos2(rect.left(), rect.center().y - name.size().y / 2.0);
+    ui.painter().galley(at, name, ink);
+    put(ui, count, rect.left() + name_w + gap, rect.center().y);
+    if selected || resp.has_focus() {
+        // sits on the hairline under the whole row
+        ui.painter().hline(rect.x_range(), rect.bottom() + 5.0, Stroke::new(2.0, p.accent));
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Where the stream starts and ends.
+fn stream_end(ui: &mut egui::Ui, label: &str, top: bool) {
+    let p = c();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), Sense::hover());
+    let x = rect.left() + STREAM_X;
+    let y = rect.center().y;
+    let pen = Stroke::new(3.0, p.stream);
+    let span = if top { y..=rect.bottom() } else { rect.top()..=y };
+    ui.painter().vline(x, span, pen);
+    ui.painter().circle_filled(egui::pos2(x, y), 1.5, p.stream);
+    put(ui, one_line(ui, label, FontId::proportional(12.0), p.faint, rect.width() - GUTTER), rect.left() + GUTTER, y);
+}
+
+/// One rule as a sentence beside the stream. A rule that takes the file away is drawn as a
+/// side arm, because the rules below it never see that file.
+fn rule_row(ui: &mut egui::Ui, rule: &Rule, runs: usize, index: usize, count: usize, intent: &mut Option<Intent>) {
+    let p = c();
+    let backdrop = ui.painter().add(egui::Shape::Noop);
+    let ink = if rule.enabled { p.text } else { p.faint };
+    let mut action = Rect::NOTHING;
+    let mut title = Rect::NOTHING;
+    let builder = egui::UiBuilder::new().id_salt(("rule", &rule.id)).sense(Sense::click());
+    let row = ui.scope_builder(builder, |ui| {
+        let margin = egui::Margin { left: GUTTER as i8, right: 10, top: 11, bottom: 13 };
+        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            let head = ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let more = icon_button(ui, Icon::More, "More for this rule");
+                    menu(&more, |ui| {
+                        let id = || rule.id.clone();
+                        if menu_item(ui, Icon::Pencil, "Edit", false) {
+                            *intent = Some(Intent::Edit(id()));
+                        }
+                        if menu_item(ui, Icon::Copy, "Duplicate", false) {
+                            *intent = Some(Intent::Duplicate(id()));
+                        }
+                        if index > 0 && menu_item(ui, Icon::Up, "Move up", false) {
+                            *intent = Some(Intent::Move(id(), index - 1));
+                        }
+                        if index + 1 < count && menu_item(ui, Icon::Down, "Move down", false) {
+                            *intent = Some(Intent::Move(id(), index + 2));
+                        }
+                        if menu_item(ui, Icon::Trash, "Delete", true) {
+                            *intent = Some(Intent::Delete(id()));
+                        }
                     });
+                    let mut on = rule.enabled;
+                    if switch(ui, &mut on, &rule.name) {
+                        *intent = Some(Intent::Toggle(rule.id.clone(), on));
+                    }
+                    ui.add_space(6.0);
+                    let mut meta = vec![];
+                    if !rule.auto_run {
+                        meta.push("only with Run now".to_string());
+                    }
+                    if rule.recursion_depth != u32::MAX {
+                        meta.push(scope_label(rule.recursion_depth).to_lowercase());
+                    }
+                    meta.push(match runs {
+                        0 => "not used in 30 days".into(),
+                        1 => "1 file in 30 days".into(),
+                        n => format!("{} files in 30 days", n),
+                    });
+                    ui.label(text(meta.join(" \u{00b7} "), 12.0, p.faint));
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(bold(&rule.name, 14.0, ink)).truncate());
+                    });
+                });
+            });
+            title = head.response.rect;
+            ui.add(egui::Label::new(condition_sentence(rule)).wrap());
+            action = ui.add(egui::Label::new(action_sentence(rule)).wrap()).rect;
+        });
+    });
+    let (rect, resp) = (row.response.rect, row.response);
+    let over = ui.rect_contains_pointer(rect);
+    if over || resp.has_focus() {
+        let lit = Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 1.0), rect.max);
+        ui.painter().set(backdrop, egui::Shape::rect_filled(lit, 8.0, p.hover));
+    }
+
+    // the stream, and this rule's place on it
+    let x = rect.left() + STREAM_X;
+    let pen = Stroke::new(3.0, p.stream);
+    ui.painter().vline(x, rect.y_range(), pen);
+    let spot = egui::pos2(x, title.center().y);
+    if rule.enabled {
+        if takes_file(rule) {
+            let y = action.top() + 8.0;
+            let bend = [
+                egui::pos2(x, y - 16.0),
+                egui::pos2(x, y - 2.0),
+                egui::pos2(x + 3.0, y),
+                egui::pos2(x + 13.0, y),
+            ];
+            let arm = egui::epaint::CubicBezierShape::from_points_stroke(bend, false, Color32::TRANSPARENT, pen);
+            ui.painter().add(arm);
+        }
+        ui.painter().circle(spot, 5.5, p.accent, Stroke::new(2.0, if over { p.hover } else { p.bg }));
+    } else {
+        ui.painter().circle(spot, 4.5, p.bg, Stroke::new(1.5, p.off));
+    }
+    if index + 1 < count {
+        ui.painter().hline(rect.left() + GUTTER..=rect.right(), rect.bottom(), Stroke::new(1.0, p.line));
+    }
+
+    // reordering
+    let handle = Rect::from_center_size(egui::pos2(rect.left() + 12.0, spot.y), egui::vec2(20.0, 26.0));
+    let grip = ui.interact(handle, ui.scope_id().with(("grip", &rule.id)), Sense::drag());
+    if over {
+        icon(ui.painter(), Icon::Grip, handle.center(), 14.0, p.faint);
+    }
+    grip.dnd_set_drag_payload(rule.id.clone());
+    grip.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to change the order");
+    let below = ui.input(|i| i.pointer.interact_pos()).is_some_and(|at| at.y > rect.center().y);
+    let gap = index + usize::from(below);
+    if resp.dnd_hover_payload::<String>().is_some() {
+        let y = if below { rect.bottom() } else { rect.top() };
+        ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, p.accent));
+    }
+    if let Some(dragged) = resp.dnd_release_payload::<String>() {
+        *intent = Some(Intent::Move((*dragged).clone(), gap));
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Edit {}", rule.name)));
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && intent.is_none() {
+        *intent = Some(Intent::Edit(rule.id.clone()));
+    }
+}
+
+/// Files that match don't reach the rules below (same test as the engine: the path changed).
+fn takes_file(rule: &Rule) -> bool {
+    rule.actions.iter().any(|a| match a.kind.as_str() {
+        "move_to_folder" | "move_to_trash" | "delete" | "rename" => true,
+        "compress" => a.params.get("delete_source").is_some_and(|v| v == "1"),
+        _ => false,
+    })
+}
+
+fn history_row(ui: &mut egui::Ui, h: &HistoryEntry) -> (egui::Response, bool) {
+    let p = c();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
+    let name = file_name(&h.original_path);
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(rect, 7.0, p.hover);
+    }
+    ui.painter().hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.line));
+    let (glyph, ink, note) = match h.status.as_str() {
+        "applied" => (Icon::Check, p.accent_text, ""),
+        "undone" => (Icon::Undo, p.faint, "Undone. "),
+        "failed" => (Icon::Warn, p.bad, "Failed: "),
+        "needs_confirmation" => (Icon::Warn, p.warn, "Needs confirmation. "),
+        _ => (Icon::Close, p.faint, "Skipped: "),
+    };
+    icon(ui.painter(), glyph, egui::pos2(rect.left() + 14.0, rect.center().y), 15.0, ink);
+    let mut undone = false;
+    let mut right = rect.right() - 8.0;
+    if h.can_undo() {
+        let spot = Rect::from_min_max(egui::pos2(right - 62.0, rect.top() + 9.0), egui::pos2(right, rect.bottom() - 9.0));
+        let mut inner = ui.new_child(egui::UiBuilder::new().id_salt(("undo", &h.id)).max_rect(spot));
+        undone = button(&mut inner, Kind::Quiet, Some(Icon::Undo), "Undo").clicked();
+    }
+    right -= 84.0;
+    let when = ui.painter().layout_no_wrap(friendly_time(h.created_at, now_secs()), FontId::proportional(12.0), p.faint);
+    let when_w = when.size().x;
+    put(ui, when, right - when_w, rect.center().y);
+    let left = rect.left() + 32.0;
+    let width = right - when_w - 16.0 - left;
+    put(ui, one_line(ui, &name, semibold(13.0), p.text, width), left, rect.top() + 15.0);
+    let what = tilde_all(h.message.as_deref().unwrap_or(&h.action_kind));
+    let line = format!("{}{} \u{00b7} {}", note, what, h.rule_name);
+    let ink = if h.status == "failed" { p.bad } else { p.dim };
+    put(ui, one_line(ui, &line, FontId::proportional(12.0), ink, width), left, rect.top() + 32.0);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    let tip = format!("{}\n{}\nClick to show it in Finder", h.original_path, line);
+    (resp.on_hover_text(tip), undone)
+}
+
+fn empty_state(ui: &mut egui::Ui, title: &str, body: &str, action: impl FnOnce(&mut egui::Ui)) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.2);
+        ui.label(bold(title, 16.0, c().text));
+        ui.scope(|ui| {
+            ui.set_max_width(400.0);
+            ui.label(text(body, 13.0, c().dim));
+        });
+        ui.add_space(12.0);
+        action(ui);
+    });
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(22.0);
+    ui.label(bold(title, 14.0, c().text));
+    ui.add_space(2.0);
+}
+
+fn setting(ui: &mut egui::Ui, title: &str, about: &str, control: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            control(ui);
+            ui.add_space(16.0);
+            ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(text(title, 13.0, c().text));
+                ui.label(text(about, 12.0, c().dim));
             });
         });
-        ui.add_space(4.0);
+    });
+    ui.add_space(6.0);
+    hairline(ui);
+}
+
+fn labelled<R>(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.label(text(label, 12.0, c().dim));
+        add(ui)
+    })
+    .inner
+}
+
+// ---------- rules as sentences ----------
+
+/// Conditions on the same field with the same operator read as one: "is stl, 3mf or step".
+fn phrases(list: &[Condition], merge: impl Fn(&Condition) -> bool) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(&Condition, Vec<String>)> = vec![];
+    for c in list {
+        let values: Vec<String> = match c.operator.as_str() {
+            "matches_regex" => vec![c.value.clone()],
+            _ => c.value.split([',', ';']).map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect(),
+        };
+        let twin = out.iter_mut().find(|(o, _)| merge(c) && (&o.kind, &o.operator) == (&c.kind, &c.operator));
+        match twin {
+            Some((_, v)) => v.extend(values),
+            None => out.push((c, values)),
+        }
+    }
+    let lead = |c: &Condition| format!("{} {} ", kind_label(&c.kind).to_lowercase(), operator_label(&c.operator));
+    out.into_iter().map(|(c, v)| (lead(c), v)).collect()
+}
+
+struct Sentence {
+    job: LayoutJob,
+    quiet: Color32,
+    strong: Color32,
+}
+
+impl Sentence {
+    fn new(enabled: bool) -> Self {
+        let p = c();
+        let strong = if enabled { p.text } else { p.faint };
+        Sentence { job: LayoutJob::default(), quiet: if enabled { p.dim } else { p.faint }, strong }
+    }
+
+    fn say(&mut self, s: &str) {
+        self.job.append(s, 0.0, format(FontId::proportional(13.0), self.quiet));
+    }
+
+    fn stress(&mut self, s: &str) {
+        self.job.append(s, 0.0, format(semibold(13.0), self.strong));
+    }
+
+    fn phrase(&mut self, (lead, values): &(String, Vec<String>)) {
+        self.say(lead);
+        for (i, v) in values.iter().enumerate() {
+            if i > 0 {
+                self.say(if i + 1 == values.len() { " or " } else { ", " });
+            }
+            self.stress(v);
+        }
+    }
+}
+
+fn condition_sentence(rule: &Rule) -> LayoutJob {
+    let mut s = Sentence::new(rule.enabled);
+    let all = phrases(&rule.mandatory, |_| true);
+    // "not a" or "not b" is something else than "not a or b"
+    let any = phrases(&rule.optional, |c| !c.operator.contains("not"));
+    if all.is_empty() && any.is_empty() {
+        s.say("Every file");
+        return s.job;
+    }
+    s.say("If ");
+    for (i, ph) in all.iter().enumerate() {
+        s.say(if i > 0 { " and " } else { "" });
+        s.phrase(ph);
+    }
+    if !all.is_empty() && !any.is_empty() {
+        s.say(", and ");
+    }
+    for (i, ph) in any.iter().enumerate() {
+        s.say(match i {
+            0 if any.len() > 1 => "either ",
+            0 => "",
+            _ => " or ",
+        });
+        s.phrase(ph);
+    }
+    s.job
+}
+
+fn action_sentence(rule: &Rule) -> LayoutJob {
+    let mut s = Sentence::new(rule.enabled);
+    if rule.actions.is_empty() {
+        s.say("No action yet, so nothing happens");
+    }
+    for (i, a) in rule.actions.iter().enumerate() {
+        let (verb, what) = action_words(a);
+        let mut verb = verb.to_string();
+        if i == 0 {
+            verb[..1].make_ascii_uppercase();
+        } else {
+            s.say(", then ");
+        }
+        s.say(&verb);
+        if !what.is_empty() {
+            s.say(" ");
+            s.stress(&what);
+        }
+    }
+    s.job
+}
+
+fn action_words(a: &Action) -> (&'static str, String) {
+    let get = |k: &str| a.params.get(k).cloned().unwrap_or_default();
+    let app = || file_name(&get("application_path")).trim_end_matches(".app").to_string();
+    match a.kind.as_str() {
+        "move_to_folder" => ("move to", tilde(&get("destination"))),
+        "copy_to_folder" => ("copy to", tilde(&get("destination"))),
+        "move_to_trash" => ("move to", "Trash".into()),
+        "delete" => ("delete permanently", String::new()),
+        "rename" if get("pattern").is_empty() => ("tidy up the name", String::new()),
+        "rename" => ("rename to", get("pattern")),
+        "add_tag" => ("tag with", get("tags")),
+        "remove_tag" => ("remove the tag", get("tags")),
+        "set_color_label" if get("label") == "clear" => ("clear the colour label", String::new()),
+        "set_color_label" => ("label", get("label")),
+        "run_script" => ("run a script", String::new()),
+        "run_shortcut" => ("run the shortcut", get("shortcut_name")),
+        "compress" if get("destination").is_empty() => ("zip next to the original", String::new()),
+        "compress" => ("zip into", tilde(&get("destination"))),
+        "uncompress" => ("unzip in place", String::new()),
+        "import_to_library" => {
+            let list = get("target_playlist");
+            let lib = if get("library_type").is_empty() { "music".into() } else { get("library_type") };
+            ("import into", if list.is_empty() { lib } else { format!("{}, {}", lib, list) })
+        }
+        "open_application" => ("open", app()),
+        "pass_file_to_application" => ("open with", app()),
+        _ => ("do something unknown", a.kind.clone()),
+    }
+}
+
+/// Name for a rule the user didn't name.
+fn suggested_name(rule: &Rule) -> String {
+    let (verb, what) = rule.actions.first().map(action_words).unwrap_or(("new rule", String::new()));
+    let mut s = format!("{} {}", verb, what.trim_end_matches('/').rsplit('/').next().unwrap_or("")).trim().to_string();
+    s[..1].make_ascii_uppercase();
+    s
+}
+
+fn scope_label(depth: u32) -> String {
+    match depth {
+        0 => "This folder only".into(),
+        1 => "1 level of subfolders".into(),
+        u32::MAX => "All subfolders".into(),
+        n => format!("{} levels of subfolders", n),
+    }
+}
+
+fn home() -> String {
+    std::env::var("HOME").unwrap_or_default()
+}
+
+/// Path as people write it: ~ instead of the home folder.
+fn tilde(path: &str) -> String {
+    match path.strip_prefix(&home()) {
+        Some(rest) if home().len() > 1 && (rest.is_empty() || rest.starts_with('/')) => format!("~{}", rest),
+        _ => path.to_string(),
+    }
+}
+
+/// The same for paths inside a message.
+fn tilde_all(s: &str) -> String {
+    match home() {
+        h if h.len() > 1 => s.replace(&format!("{}/", h), "~/"),
+        _ => s.to_string(),
+    }
+}
+
+// ---------- editor pieces ----------
+
+fn condition_group(ui: &mut egui::Ui, title: &str, about: &str, list: &mut Vec<Condition>, group: usize) {
+    section(ui, title);
+    if list.is_empty() {
+        ui.label(text(about, 12.0, c().dim));
+    }
+    let mut remove = None;
+    for (i, cond) in list.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let before = cond.kind.clone();
+            combo(ui, ("kind", group, i), kind_label(&cond.kind), 160.0, |ui| {
+                for k in KINDS {
+                    ui.selectable_value(&mut cond.kind, k.to_string(), kind_label(k));
+                }
+            });
+            let allowed = allowed_operators(&cond.kind);
+            if cond.kind != before && !allowed.contains(&cond.operator.as_str()) {
+                cond.operator = allowed[0].to_string();
+            }
+            combo(ui, ("op", group, i), operator_label(&cond.operator), 160.0, |ui| {
+                for o in allowed {
+                    ui.selectable_value(&mut cond.operator, o.to_string(), operator_label(o));
+                }
+            });
+            let width = ui.available_width() - 26.0 - 8.0;
+            let choices: &[&str] = match cond.kind.as_str() {
+                "color_label" => &COLOR_LABELS,
+                "kind" => &FILE_KINDS,
+                _ => &[],
+            };
+            if choices.is_empty() {
+                field(ui, &mut cond.value, value_hint(&cond.kind, &cond.operator), width);
+            } else {
+                let current = if cond.value.is_empty() { "Choose one" } else { &cond.value }.to_string();
+                combo(ui, ("value", group, i), &current, width, |ui| {
+                    for v in choices {
+                        ui.selectable_value(&mut cond.value, v.to_string(), *v);
+                    }
+                });
+            }
+            if icon_button(ui, Icon::Close, "Remove this condition").clicked() {
+                remove = Some(i);
+            }
+        });
     }
     if let Some(i) = remove {
         list.remove(i);
     }
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        if ui
-            .add(
-                egui::Button::new(RichText::new("+ condition").size(11.0).color(ACCENT_TEXT))
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0, BORDER))
-                    .corner_radius(6.0)
-                    .min_size(egui::vec2(0.0, 22.0)),
-            )
-            .clicked()
-        {
-            list.push(Condition {
-                id: new_id(),
-                kind: "name".into(),
-                operator: "contains".into(),
-                value: String::new(),
+    if button(ui, Kind::Quiet, Some(Icon::Plus), "Add condition").clicked() {
+        let (kind, operator) = ("name".into(), "contains".into());
+        list.push(Condition { id: new_id(), kind, operator, value: String::new() });
+    }
+}
+
+fn action_editor(ui: &mut egui::Ui, a: &mut Action, i: usize, tags: &[String], remove: &mut Option<usize>) {
+    if i > 0 {
+        ui.add_space(4.0);
+        hairline(ui);
+        ui.add_space(4.0);
+    }
+    ui.horizontal_top(|ui| {
+        let before = a.kind.clone();
+        // in a row of its own, which centres the label in the box
+        ui.horizontal(|ui| {
+            combo(ui, ("action", i), action_label(&a.kind), 200.0, |ui| {
+                for k in ACTIONS {
+                    ui.selectable_value(&mut a.kind, k.to_string(), action_label(k));
+                }
             });
+        });
+        if a.kind != before {
+            a.params = default_params(&a.kind);
+        }
+        let width = ui.available_width() - 26.0 - 8.0;
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            for p in action_params(&a.kind) {
+                action_param(ui, a, *p, i, tags, width);
+            }
+            match a.kind.as_str() {
+                "delete" => hint(ui, "Skips the Trash. This can't be undone.", true),
+                "move_to_trash" => hint(ui, "The file can be put back from the history.", false),
+                "uncompress" => hint(ui, "The contents land next to the ZIP file.", false),
+                _ => {}
+            }
+        });
+        if icon_button(ui, Icon::Close, "Remove this action").clicked() {
+            *remove = Some(i);
         }
     });
 }
 
-fn condition_value_ui(ui: &mut egui::Ui, c: &mut Condition, mandatory: bool, i: usize) {
-    match c.kind.as_str() {
-        "color_label" => {
-            egui::ComboBox::from_id_salt(("cval", mandatory, i))
-                .selected_text(if c.value.is_empty() {
-                    "pick a label".to_string()
-                } else {
-                    c.value.clone()
-                })
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for l in COLOR_LABELS {
-                        ui.selectable_value(&mut c.value, l.to_string(), l);
-                    }
-                });
-        }
-        "kind" => {
-            egui::ComboBox::from_id_salt(("cvalk", mandatory, i))
-                .selected_text(if c.value.is_empty() {
-                    "pick a kind".to_string()
-                } else {
-                    c.value.clone()
-                })
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    for k in FILE_KINDS {
-                        ui.selectable_value(&mut c.value, k.to_string(), k);
-                    }
-                });
-        }
-        _ => {
-            field(
-                ui,
-                &mut c.value,
-                value_hint(&c.kind, &c.operator),
-                f32::INFINITY,
-            );
-        }
+fn hint(ui: &mut egui::Ui, s: &str, bad: bool) {
+    ui.add_space(5.0);
+    ui.add(egui::Label::new(text(s, 12.0, if bad { c().bad } else { c().dim })).wrap());
+}
+
+fn flag(ui: &mut egui::Ui, a: &mut Action, key: &str, label: &str) {
+    let mut on = a.params.get(key).is_some_and(|x| x == "1");
+    if ui.checkbox(&mut on, text(label, 13.0, c().text)).changed() {
+        a.params.insert(key.into(), if on { "1" } else { "0" }.into());
     }
 }
 
-fn action_param_ui(ui: &mut egui::Ui, a: &mut Action, p: Param, i: usize, custom_tags: &[String]) {
+fn param_field(ui: &mut egui::Ui, a: &mut Action, key: &str, hint: &str, width: f32) {
+    let mut v = a.params.get(key).cloned().unwrap_or_default();
+    if field(ui, &mut v, hint, width).changed() {
+        a.params.insert(key.into(), v);
+    }
+}
+
+fn param_choice(ui: &mut egui::Ui, a: &mut Action, key: &str, i: usize, width: f32, choices: &[(&str, &str)]) {
+    let cur = a.params.get(key).cloned().unwrap_or_default();
+    let label = choices.iter().find(|(v, _)| *v == cur).map_or(cur.as_str(), |(_, l)| l);
+    let mut picked = cur.clone();
+    combo(ui, (key, i), label, width, |ui| {
+        for (v, l) in choices {
+            ui.selectable_value(&mut picked, v.to_string(), *l);
+        }
+    });
+    if picked != cur {
+        a.params.insert(key.into(), picked);
+    }
+}
+
+fn picker(ui: &mut egui::Ui, a: &mut Action, key: &str, sample: &str, what: &str, prompt: &str, width: f32) {
+    ui.horizontal(|ui| {
+        param_field(ui, a, key, sample, width - 98.0);
+        if button(ui, Kind::Plain, None, "Choose\u{2026}").clicked() {
+            if let Some(path) = pick(what, prompt) {
+                a.params.insert(key.into(), tilde(&path));
+            }
+        }
+    });
+}
+
+fn action_param(ui: &mut egui::Ui, a: &mut Action, p: Param, i: usize, tags: &[String], width: f32) {
     match p {
         Param::Destination => {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Destination").size(10.5).color(TEXT_FAINT));
-                let mut v = a.params.get("destination").cloned().unwrap_or_default();
-                let before = v.clone();
-                field(ui, &mut v, "~/Archive/{year}", 180.0);
-                if v != before {
-                    a.params.insert("destination".into(), v);
-                }
-                if ui.small_button("Choose\u{2026}").clicked() {
-                    if let Some(picked) = pick_folder_dialog() {
-                        a.params.insert("destination".into(), picked);
+            let sample = if a.kind == "compress" { "Next to the original" } else { "~/Archive/{year}" };
+            picker(ui, a, "destination", sample, "folder", "Choose the destination", width);
+            hint(ui, "{year} {month} {day} become today's date, {fyear} {fmonth} {fday} the file's.", false);
+        }
+        Param::ArchiveName => {
+            labelled(ui, "Archive name", |ui| param_field(ui, a, "archive_name", "{name}-{timestamp}.zip", width));
+        }
+        Param::RenamePattern => {
+            param_field(ui, a, "pattern", "{name}-{current_date}.{extension}", width);
+            hint(ui, "You can use {name} {extension} {current_date} {date_created} {date_modified} {size}.", false);
+        }
+        Param::CleanFileName => flag(ui, a, "clean_file_name", "Tidy the name: lower case, dashes, no accents"),
+        Param::Tags => {
+            param_field(ui, a, "tags", "receipt, tax", width);
+            let mut list: Vec<String> = a.params.get("tags").map_or(vec![], |t| {
+                t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+            });
+            ui.horizontal_wrapped(|ui| {
+                for t in tags.iter().filter(|t| !list.contains(t)).cloned().collect::<Vec<_>>() {
+                    if button(ui, Kind::Quiet, Some(Icon::Plus), &t).clicked() {
+                        list.push(t);
+                        a.params.insert("tags".into(), list.join(", "));
                     }
                 }
             });
-            ui.label(
-                RichText::new("Tokens: {year} {month} {day} (today) \u{00b7} {fyear} {fmonth} {fday} (file date)")
-                    .size(9.5)
-                    .color(TEXT_FAINT),
-            );
-        }
-        Param::ArchiveName => edit_param(
-            ui,
-            a,
-            "archive_name",
-            "{name}-{timestamp}.zip",
-            "Archive name",
-            240.0,
-        ),
-        Param::RenamePattern => {
-            edit_param(
-                ui,
-                a,
-                "pattern",
-                "{name}-{current_date}.{extension}",
-                "Pattern",
-                240.0,
-            );
-            ui.label(
-                RichText::new(
-                    "Tokens: {name} {extension} {current_date} {date_created} {date_modified} {size}",
-                )
-                .size(9.5)
-                .color(TEXT_FAINT),
-            );
-            let mut clean = a
-                .params
-                .get("clean_file_name")
-                .map(|x| x == "1")
-                .unwrap_or(false);
-            if ui
-                .checkbox(&mut clean, RichText::new("also kebab-case it").size(10.5))
-                .changed()
-            {
-                a.params.insert(
-                    "clean_file_name".into(),
-                    if clean { "1" } else { "0" }.into(),
-                );
-            }
-        }
-        Param::Tags => {
-            edit_param(ui, a, "tags", "receipt, tax", "Tags", 220.0);
-            if !custom_tags.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    for t in custom_tags {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new(t).size(10.0).color(ACCENT_TEXT))
-                                    .fill(BG_SUNKEN)
-                                    .corner_radius(5.0),
-                            )
-                            .on_hover_text("Add this saved tag")
-                            .clicked()
-                        {
-                            let cur = a.params.get("tags").cloned().unwrap_or_default();
-                            let mut list: Vec<String> = cur
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if !list.iter().any(|x| x == t) {
-                                list.push(t.clone());
-                            }
-                            a.params.insert("tags".into(), list.join(", "));
-                        }
-                    }
-                });
-            }
         }
         Param::ColorLabel => {
-            let cur = a.params.get("label").cloned().unwrap_or_default();
-            let mut sel = if cur.is_empty() {
-                "blue".to_string()
-            } else {
-                cur
-            };
-            egui::ComboBox::from_id_salt(("clabel", i))
-                .selected_text(if sel == "clear" {
-                    "Clear label".to_string()
-                } else {
-                    sel.clone()
-                })
-                .width(150.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut sel, "clear".into(), "Clear label");
-                    for l in COLOR_LABELS {
-                        ui.selectable_value(&mut sel, l.to_string(), l);
-                    }
-                });
-            a.params.insert("label".into(), sel);
+            let mut choices = vec![("clear", "Clear the label")];
+            choices.extend(COLOR_LABELS.map(|l| (l, l)));
+            param_choice(ui, a, "label", i, 200.0, &choices);
         }
         Param::Script => {
             let mut v = a.params.get("script").cloned().unwrap_or_default();
-            let before = v.clone();
-            egui::Frame::NONE
-                .fill(BG_CARD_HI)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(6.0)
-                .inner_margin(egui::Margin::symmetric(6, 4))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut v)
-                            .frame(egui::Frame::NONE)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(3)
-                            .hint_text("echo \"$RIVERRUN_FILE\""),
-                    );
-                });
-            if v != before {
+            if code_field(ui, &mut v, "echo \"$RIVERRUN_FILE\"").changed() {
                 a.params.insert("script".into(), v);
             }
-            ui.label(
-                RichText::new(
-                    "Runs once per matching file with RIVERRUN_FILE set. Skipped in Dry run, 60 s timeout, not undoable.",
-                )
-                .size(9.5)
-                .color(TEXT_FAINT),
+            hint(
+                ui,
+                "Bash, once per file, with its path in $RIVERRUN_FILE. Stopped after 60 seconds. Can't be undone.",
+                false,
             );
         }
-        Param::ShortcutName => {
-            edit_param(ui, a, "shortcut_name", "Shortcut name", "Shortcut", 220.0)
-        }
+        Param::ShortcutName => param_field(ui, a, "shortcut_name", "Name of the shortcut", width),
         Param::LibraryType => {
-            let cur = a
-                .params
-                .get("library_type")
-                .cloned()
-                .unwrap_or_else(|| "music".into());
-            let mut sel = cur;
-            egui::ComboBox::from_id_salt(("lib", i))
-                .selected_text(sel.clone())
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for l in ["photos", "music", "tv"] {
-                        ui.selectable_value(&mut sel, l.to_string(), l);
-                    }
-                });
-            a.params.insert("library_type".into(), sel);
+            param_choice(ui, a, "library_type", i, 200.0, &[("music", "Music"), ("photos", "Photos"), ("tv", "TV")]);
         }
         Param::Playlist => {
-            edit_param(
-                ui,
-                a,
-                "target_playlist",
-                "Playlist or album (optional)",
-                "Target",
-                220.0,
-            );
-            ui.label(
-                RichText::new("Needs Automation permission (System Settings \u{2192} Privacy & Security).")
-                    .size(9.5)
-                    .color(TEXT_FAINT),
-            );
+            labelled(ui, "Playlist or album", |ui| param_field(ui, a, "target_playlist", "Optional", width));
+            hint(ui, "macOS asks for permission the first time.", false);
         }
         Param::ApplicationPath => {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Application").size(10.5).color(TEXT_FAINT));
-                let mut v = a
-                    .params
-                    .get("application_path")
-                    .cloned()
-                    .unwrap_or_default();
-                let before = v.clone();
-                field(ui, &mut v, "/Applications/App.app", 180.0);
-                if v != before {
-                    a.params.insert("application_path".into(), v);
-                }
-                if ui.small_button("Choose\u{2026}").clicked() {
-                    if let Some(picked) = pick_file_dialog() {
-                        a.params.insert("application_path".into(), picked);
-                    }
-                }
-            });
+            picker(ui, a, "application_path", "/Applications/Preview.app", "file", "Choose an application", width);
         }
-        Param::PassFile => {
-            let mut v = a.params.get("pass_file").map(|x| x == "1").unwrap_or(false);
-            if ui
-                .checkbox(&mut v, RichText::new("pass the file to it").size(10.5))
-                .changed()
-            {
-                a.params
-                    .insert("pass_file".into(), if v { "1" } else { "0" }.into());
-            }
-        }
+        Param::PassFile => flag(ui, a, "pass_file", "Hand it the file"),
         Param::Conflict => {
-            let cur = a
-                .params
-                .get("conflict")
-                .cloned()
-                .unwrap_or_else(|| "rename".into());
-            let mut sel = cur;
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("If a file already exists")
-                        .size(10.5)
-                        .color(TEXT_FAINT),
-                );
-                egui::ComboBox::from_id_salt(("conf", i))
-                    .selected_text(conflict_label(&sel))
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut sel, "rename".into(), "Rename to avoid it");
-                        ui.selectable_value(&mut sel, "skip".into(), "Skip the file");
-                        ui.selectable_value(&mut sel, "replace".into(), "Replace existing");
-                    });
+            labelled(ui, "If the name is taken there", |ui| {
+                let choices = [("rename", "Keep both, add a number"), ("skip", "Leave the file here"), ("replace", "Replace the other file")];
+                param_choice(ui, a, "conflict", i, 220.0, &choices);
             });
-            a.params.insert("conflict".into(), sel);
         }
-        Param::DeleteSource => {
-            let mut v = a
-                .params
-                .get("delete_source")
-                .map(|x| x == "1")
-                .unwrap_or(false);
-            if ui
-                .checkbox(
-                    &mut v,
-                    RichText::new("delete the source after zipping (permanent)").size(10.5),
-                )
-                .changed()
-            {
-                a.params.insert(
-                    "delete_source".into(),
-                    if v { "1" } else { "0" }.into(),
-                );
-            }
-        }
-        Param::CleanFileName => {}
+        Param::DeleteSource => flag(ui, a, "delete_source", "Delete the original afterwards (can't be undone)"),
     }
-}
-
-fn edit_param(ui: &mut egui::Ui, a: &mut Action, key: &str, hint: &str, label: &str, width: f32) {
-    let mut v = a.params.get(key).cloned().unwrap_or_default();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(10.5).color(TEXT_FAINT));
-        let before = v.clone();
-        field(ui, &mut v, hint, width);
-        if v != before {
-            a.params.insert(key.into(), v);
-        }
-    });
 }
 
 fn default_params(kind: &str) -> std::collections::BTreeMap<String, String> {
-    let mut m = std::collections::BTreeMap::new();
-    match kind {
-        "move_to_folder" | "copy_to_folder" => {
-            m.insert("conflict".into(), "rename".into());
-        }
-        "import_to_library" => {
-            // default library is music
-            m.insert("library_type".into(), "music".into());
-            m.insert("target_playlist".into(), String::new());
-        }
-        "set_color_label" => {
-            m.insert("label".into(), "blue".into());
-        }
-        _ => {}
-    }
-    m
+    let set: &[(&str, &str)] = match kind {
+        "move_to_folder" | "copy_to_folder" => &[("conflict", "rename")],
+        "import_to_library" => &[("library_type", "music")],
+        "set_color_label" => &[("label", "blue")],
+        _ => &[],
+    };
+    set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-fn conflict_label(s: &str) -> &'static str {
-    match s {
-        "skip" => "Skip the file",
-        "replace" => "Replace existing",
-        _ => "Rename to avoid it",
-    }
+// ---------- macOS helpers ----------
+
+/// `open`, on a thread so the child is reaped without holding up the window.
+fn open(args: &[&str]) {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    std::thread::spawn(move || std::process::Command::new("/usr/bin/open").args(args).output());
 }
 
-// ---------- layout bits ----------
-
-fn setting_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    section_label(ui, title);
-    ui.add_space(3.0);
-    egui::Frame::NONE
-        .fill(BG_CARD)
-        .corner_radius(10.0)
-        .inner_margin(egui::Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            body(ui);
-        });
-    ui.add_space(8.0);
+/// The system's own file dialog, by way of AppleScript. `what` is "file" or "folder".
+fn pick(what: &str, prompt: &str) -> Option<String> {
+    let script = format!("POSIX path of (choose {} with prompt \"{}\")", what, prompt);
+    let out = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).output().ok()?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
+    (out.status.success() && !path.is_empty()).then_some(path)
 }
 
-fn setting_row(ui: &mut egui::Ui, title: &str, subtitle: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(12.5).color(TEXT));
-            ui.label(RichText::new(subtitle).size(10.0).color(TEXT_FAINT));
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            add(ui);
-        });
-    });
-    ui.add_space(3.0);
-}
-
-fn empty_state(ui: &mut egui::Ui, title: &str, body: &str) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(70.0);
-        ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
-        ui.add_space(4.0);
-        ui.label(RichText::new(body).size(11.5).color(TEXT_FAINT));
-    });
-}
-
-fn last_component(p: &str) -> String {
-    let s = shellexpand(p);
-    s.rsplit('/').find(|x| !x.is_empty()).unwrap_or(&s).to_string()
-}
-
-fn shorten_tail(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    format!(
-        "\u{2026}{}",
-        s.chars().skip(s.chars().count() - max).collect::<String>()
-    )
-}
-
-fn shorten_middle(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        return s.to_string();
-    }
-    let keep = (max / 2).saturating_sub(1);
-    let head: String = s.chars().take(keep).collect();
-    let tail: String = s.chars().skip(n - keep).collect();
-    format!("{}\u{2026}{}", head, tail)
-}
-
-fn human_time(epoch: u64) -> String {
-    let ts = engine::format_ts(engine::local(epoch as i64)); // yyyy-MM-dd_HH-mm-ss
-    let mut parts = ts.split('_');
-    let date = parts.next().unwrap_or("");
-    let time = parts.next().unwrap_or("");
-    let hm: Vec<&str> = time.split('-').take(2).collect();
-    format!("{} {}", date, hm.join(":"))
-}
-
-// ---------- native pickers (AppleScript: no extra crates) ----------
-
-fn osascript(script: &str) -> Option<String> {
-    let out = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
-}
-
-fn pick_folder_dialog() -> Option<String> {
-    let p = osascript("POSIX path of (choose folder with prompt \"Watch this folder\")")?;
-    Some(p.trim_end_matches('/').to_string())
-}
-
-fn pick_file_dialog() -> Option<String> {
-    osascript("POSIX path of (choose file with prompt \"Choose an application\")")
-}
-
-fn prompt_text(prompt: &str, existing: &[String]) -> Option<String> {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!(
-        "text returned of (display dialog \"{}\" default answer \"\" buttons {{\"Cancel\", \"Add\"}} default button \"Add\")",
-        esc(prompt)
-    );
-    let v = osascript(&script)?.trim().to_string();
-    if v.is_empty() || existing.iter().any(|e| e.eq_ignore_ascii_case(&v)) {
-        None
-    } else {
-        Some(v)
-    }
-}
-
-// ---------- toasts ----------
-
-impl App {
-    fn toasts_ui(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        self.toasts
-            .retain(|t| now.duration_since(t.at) < Duration::from_secs(4));
-        if self.toasts.is_empty() {
-            return;
-        }
-        ctx.request_repaint_after(Duration::from_millis(500));
-        egui::Area::new(egui::Id::unique("toasts"))
-            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -18.0))
-            .order(egui::Order::Foreground)
-            .interactable(false)
-            .show(ctx, |ui| {
-                for t in &self.toasts {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgb(38, 40, 48))
-                        .stroke(Stroke::new(
-                            1.0,
-                            if t.bad {
-                                Color32::from_rgb(110, 60, 60)
-                            } else {
-                                BORDER
-                            },
-                        ))
-                        .corner_radius(9.0)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_max_width(340.0);
-                            ui.label(
-                                RichText::new(&t.text)
-                                    .size(11.5)
-                                    .color(if t.bad { BAD } else { TEXT }),
-                            );
-                        });
-                    ui.add_space(5.0);
-                }
-            });
-    }
-}
-
-// ---------- screenshot capture ----------
-// Uses egui's built-in request_screenshot (the renderer reads back the frame itself).
+// ---------- screenshots ----------
 
 impl App {
     fn capture_frame(&mut self, ctx: &egui::Context) {
-        if let Some(cap) = &mut self.capture {
-            if cap.done || cap.requested {
-                return;
-            }
-            if self.frame_no < 30 && cap.started.elapsed() < Duration::from_secs(2) {
-                return;
-            }
-            cap.requested = true;
-            let path = cap.path.clone();
-            ctx.request_screenshot(move |img| {
-                let w = img.width();
-                let h = img.height();
-                let lw = 960usize;
-                let lh = 620usize;
-                let (w, h, rgba) = if w >= lw * 2 && h >= lh * 2 {
-                    let sx = w / lw;
-                    let sy = h / lh;
-                    let mut out = vec![0u8; lw * lh * 4];
-                    for y in 0..lh {
-                        for x in 0..lw {
-                            let mut acc = [0u32; 4];
-                            for dy in 0..sy {
-                                for dx in 0..sx {
-                                    let p = img.pixels[(y * sy + dy) * w + x * sx + dx];
-                                    acc[0] += p.r() as u32;
-                                    acc[1] += p.g() as u32;
-                                    acc[2] += p.b() as u32;
-                                    acc[3] += p.a() as u32;
-                                }
-                            }
-                            let nn = (sy * sx) as u32;
-                            let o = (y * lw + x) * 4;
-                            out[o] = (acc[0] / nn) as u8;
-                            out[o + 1] = (acc[1] / nn) as u8;
-                            out[o + 2] = (acc[2] / nn) as u8;
-                            out[o + 3] = (acc[3] / nn) as u8;
-                        }
-                    }
-                    (lw as u32, lh as u32, out)
-                } else {
-                    let mut rgba = Vec::with_capacity(img.pixels.len() * 4);
-                    for p in &img.pixels {
-                        rgba.extend([p.r(), p.g(), p.b(), 255]);
-                    }
-                    (w as u32, h as u32, rgba)
-                };
-                if let Some(png) = encode_png(&rgba, w, h) {
-                    let _ = std::fs::write(&path, png);
-                }
-                std::process::exit(0);
-            });
+        let Some(cap) = &mut self.capture else { return };
+        if cap.done || cap.requested || (self.frame_no < 30 && cap.started.elapsed() < Duration::from_secs(2)) {
+            return;
         }
+        cap.requested = true;
+        let path = cap.path.clone();
+        ctx.request_screenshot(move |img| {
+            let rgba: Vec<u8> = img.pixels.iter().flat_map(|p| [p.r(), p.g(), p.b(), 255]).collect();
+            if let Some(png) = encode_png(&rgba, img.width() as u32, img.height() as u32) {
+                let _ = std::fs::write(&path, png);
+            }
+            std::process::exit(0);
+        });
     }
 }
 
@@ -3050,4 +2010,36 @@ fn adler32(data: &[u8]) -> u32 {
         b = (b + a) % 65521;
     }
     (b << 16) | a
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cond(kind: &str, operator: &str, value: &str) -> Condition {
+        Condition { id: new_id(), kind: kind.into(), operator: operator.into(), value: value.into() }
+    }
+
+    #[test]
+    fn rules_read_like_the_engine_behaves() {
+        let mut r = Rule::new("f", 0);
+        assert_eq!(condition_sentence(&r).text, "Every file");
+        r.mandatory = vec![cond("extension", "is", "stl"), cond("name", "contains", "v2"), cond("extension", "is", "3mf;step")];
+        assert_eq!(condition_sentence(&r).text, "If extension is stl, 3mf or step and name contains v2");
+        r.optional = vec![cond("name", "is_not", "a"), cond("name", "is_not", "b")];
+        r.mandatory.truncate(1);
+        assert_eq!(condition_sentence(&r).text, "If extension is stl, and either name is not a or name is not b");
+
+        let act = |kind: &str, k: &str, v: &str| Action {
+            kind: kind.into(),
+            params: [(k.to_string(), v.to_string())].into(),
+            ..Default::default()
+        };
+        r.actions = vec![act("add_tag", "tags", "tax")];
+        assert!(!takes_file(&r));
+        r.actions.push(act("move_to_folder", "destination", "/x/Invoices"));
+        assert!(takes_file(&r));
+        assert_eq!(action_sentence(&r).text, "Tag with tax, then move to /x/Invoices");
+        assert_eq!(suggested_name(&r), "Tag with tax");
+    }
 }

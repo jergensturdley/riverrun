@@ -322,6 +322,12 @@ pub struct Folder {
     pub created_at: u64,
 }
 
+impl Folder {
+    pub fn name(&self) -> String {
+        crate::engine::file_name(&crate::engine::shellexpand(&self.path))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct HistoryEntry {
@@ -337,6 +343,13 @@ pub struct HistoryEntry {
     pub status: String, // applied | undone | failed | skipped | needs_confirmation
     pub message: Option<String>,
     pub created_at: u64,
+}
+
+impl HistoryEntry {
+    /// A failed rule can still have moved the file first.
+    pub fn can_undo(&self) -> bool {
+        self.reversible && matches!(self.status.as_str(), "applied" | "failed")
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
@@ -360,6 +373,8 @@ pub struct CustomTag {
 #[serde(default)]
 pub struct Settings {
     pub watching_paused: bool,
+    /// when a pause ends by itself (epoch seconds); 0 = not before the user says so
+    pub paused_until: u64,
     pub settle_interval_secs: f64, // original: 1.0 (hardcoded)
     pub history_max_days: u64,     // original setting history_max_days
     pub notifications: bool,
@@ -372,6 +387,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             watching_paused: false,
+            paused_until: 0,
             settle_interval_secs: 1.0,
             history_max_days: 30,
             notifications: false,
@@ -379,6 +395,16 @@ impl Default for Settings {
             launch_at_login: false,
             show_dock_icon: true,
         }
+    }
+}
+
+impl Settings {
+    pub fn pause(&mut self, until: u64) {
+        (self.watching_paused, self.paused_until) = (true, until);
+    }
+
+    pub fn resume(&mut self) {
+        (self.watching_paused, self.paused_until) = (false, 0);
     }
 }
 
