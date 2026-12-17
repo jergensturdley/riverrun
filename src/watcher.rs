@@ -118,6 +118,13 @@ impl Core {
         self.repaint();
     }
 
+    /// Record the current store as matching what is already on disk, so launch doesn't rewrite it.
+    pub fn mark_saved(&self, store: &Store) {
+        if let Ok(json) = serde_json::to_string_pretty(store) {
+            *self.saved.lk() = hash_of(&json);
+        }
+    }
+
     /// Write the store if it changed since the last save. Ok(true) when it was written.
     pub fn save(&self) -> Result<bool, String> {
         if !self.writable {
@@ -171,11 +178,19 @@ fn hash_of<T: Hash + ?Sized>(v: &T) -> u64 {
 /// Replace a file so a crash leaves either the old contents or the new, never half of one.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let mut f = std::fs::File::create(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(".riverrun-{}-{}.tmp", std::process::id(), new_id()));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn now_ns() -> i64 {
@@ -502,15 +517,19 @@ impl Watcher {
                 Err(RecvTimeoutError::Disconnected) => return,
             }
             let step = catch_unwind(AssertUnwindSafe(|| self.step(msgs)));
-            wake = step.unwrap_or_else(|_| {
-                *self.core.status.lk() = "The watcher hit an internal error and carried on".into();
-                Instant::now() + Duration::from_secs(5)
-            });
+            wake = match step {
+                Ok(Some(next)) => next,
+                Ok(None) => return,
+                Err(_) => {
+                    *self.core.status.lk() = "The watcher hit an internal error and carried on".into();
+                    Instant::now() + Duration::from_secs(5)
+                }
+            };
         }
     }
 
-    /// Handle what came in, do what is due, and return when to look again.
-    fn step(&mut self, msgs: Vec<Msg>) -> Instant {
+    /// Handle what came in, do what is due, and return when to look again (None = quit).
+    fn step(&mut self, msgs: Vec<Msg>) -> Option<Instant> {
         let mut quit = None;
         let mut rescan = BTreeSet::new();
         for m in msgs {
@@ -538,7 +557,7 @@ impl Watcher {
             self.dirty = true;
             self.save_state();
             let _ = ack.send(());
-            return Instant::now() + HEARTBEAT;
+            return None;
         }
         for folder in rescan {
             self.scan(&folder);
@@ -558,7 +577,7 @@ impl Watcher {
             self.core.repaint();
         }
         self.save_state();
-        due.min(self.next_check).min(self.next_sweep)
+        Some(due.min(self.next_check).min(self.next_sweep))
     }
 
     /// The heartbeat brings us here at least once a minute.
@@ -989,11 +1008,22 @@ fn folder_problem(path: &Path, e: &std::io::Error) -> String {
 
 /// Post a macOS notification from osascript (no NotificationCenter crate).
 fn notify_user(title: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title));
+    let (title, body) = (title.to_string(), body.to_string());
     // its own thread so the child is reaped without holding anything up
     std::thread::spawn(move || {
-        std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).output()
+        std::process::Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+            ])
+            .arg(title)
+            .arg(body)
+            .output()
     });
 }
 

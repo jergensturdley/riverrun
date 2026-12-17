@@ -133,15 +133,25 @@ impl App {
                 rule.name = "Sort invoices".into();
                 rule.mandatory = vec![cond("extension", "is", "pdf")];
                 rule.optional = vec![cond("contents", "contains", "invoice"), cond("name", "contains", "receipt")];
-                let params = [("destination", "~/Documents/Invoices/{year}"), ("conflict", "rename")];
-                for (position, kind) in ["move_to_folder", "add_tag"].iter().enumerate() {
-                    rule.actions.push(Action {
+                rule.actions = vec![
+                    Action {
                         id: new_id(),
-                        kind: kind.to_string(),
-                        params: params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
-                        position,
-                    });
-                }
+                        kind: "move_to_folder".into(),
+                        params: [
+                            ("destination".into(), "~/Documents/Invoices/{year}".into()),
+                            ("conflict".into(), "rename".into()),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        position: 0,
+                    },
+                    Action {
+                        id: new_id(),
+                        kind: "add_tag".into(),
+                        params: [("tags".into(), "receipt".into())].into_iter().collect(),
+                        position: 1,
+                    },
+                ];
             }
             "settings" => self.settings_open = true,
             "preview" => {
@@ -626,7 +636,8 @@ impl App {
         }
         let known = {
             let store = self.core.store.lk();
-            let known = store.folders.iter().find(|f| shellexpand(&f.path) == path);
+            let norm = path.trim_end_matches('/');
+            let known = store.folders.iter().find(|f| shellexpand(&f.path).trim_end_matches('/') == norm);
             known.map(|f| f.id.clone())
         };
         if let Some(id) = known {
@@ -952,7 +963,7 @@ impl App {
         let mut reveal = None;
         let empty = {
             let store = self.core.store.lk();
-            let root = format!("{}/", shellexpand(&folder.path));
+            let root = format!("{}/", shellexpand(&folder.path).trim_end_matches('/'));
             let here = |h: &&HistoryEntry| match store.rules.iter().find(|r| Some(&r.id) == h.rule_id.as_ref()) {
                 Some(rule) => rule.folder_id == folder.id,
                 None => h.original_path.starts_with(&root), // its rule was deleted since
@@ -1615,10 +1626,8 @@ fn action_sentence(rule: &Rule) -> LayoutJob {
     }
     for (i, a) in rule.actions.iter().enumerate() {
         let (verb, what) = action_words(a);
-        let mut verb = verb.to_string();
-        if i == 0 {
-            verb[..1].make_ascii_uppercase();
-        } else {
+        let verb = if i == 0 { capitalize_first(verb) } else { verb.to_string() };
+        if i > 0 {
             s.say(", then ");
         }
         s.say(&verb);
@@ -1663,9 +1672,16 @@ fn action_words(a: &Action) -> (&'static str, String) {
 /// Name for a rule the user didn't name.
 fn suggested_name(rule: &Rule) -> String {
     let (verb, what) = rule.actions.first().map(action_words).unwrap_or(("new rule", String::new()));
-    let mut s = format!("{} {}", verb, what.trim_end_matches('/').rsplit('/').next().unwrap_or("")).trim().to_string();
-    s[..1].make_ascii_uppercase();
-    s
+    let raw = format!("{} {}", verb, what.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
+    capitalize_first(raw.trim())
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 fn scope_label(depth: u32) -> String {
@@ -1855,7 +1871,12 @@ fn action_param(ui: &mut egui::Ui, a: &mut Action, p: Param, i: usize, tags: &[S
                 t.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
             });
             ui.horizontal_wrapped(|ui| {
-                for t in tags.iter().filter(|t| !list.contains(t)).cloned().collect::<Vec<_>>() {
+                for t in tags
+                    .iter()
+                    .filter(|t| !list.iter().any(|x| x.eq_ignore_ascii_case(t)))
+                    .cloned()
+                    .collect::<Vec<_>>()
+                {
                     if button(ui, Kind::Quiet, Some(Icon::Plus), &t).clicked() {
                         list.push(t);
                         a.params.insert("tags".into(), list.join(", "));
@@ -1921,8 +1942,15 @@ fn open(args: &[&str]) {
 
 /// The system's own file dialog, by way of AppleScript. `what` is "file" or "folder".
 fn pick(what: &str, prompt: &str) -> Option<String> {
-    let script = format!("POSIX path of (choose {} with prompt \"{}\")", what, prompt);
-    let out = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).output().ok()?;
+    let expr = match what {
+        "folder" => "POSIX path of (choose folder with prompt (item 1 of argv))",
+        "file" => "POSIX path of (choose file with prompt (item 1 of argv))",
+        _ => return None,
+    };
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", "on run argv", "-e", expr, "-e", "end run", "--", prompt])
+        .output()
+        .ok()?;
     let path = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
     (out.status.success() && !path.is_empty()).then_some(path)
 }
@@ -1972,7 +2000,11 @@ pub fn encode_png(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
         crc_input.extend_from_slice(data);
         out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
     }
-    let stride = (w as usize) * 4;
+    let stride = (w as usize).checked_mul(4)?;
+    let total = stride.checked_mul(h as usize)?;
+    if rgba.len() < total {
+        return None;
+    }
     let mut raw = Vec::with_capacity((stride + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);

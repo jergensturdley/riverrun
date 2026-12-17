@@ -13,15 +13,19 @@ use std::path::{Path, PathBuf};
 use ui::App;
 use watcher::Core;
 
-fn store_path() -> PathBuf {
+fn store_dir() -> PathBuf {
     // RIVERRUN_STORE_DIR: tests and trial runs away from the real configuration
-    let base = std::env::var_os("RIVERRUN_STORE_DIR")
+    std::env::var_os("RIVERRUN_STORE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
             let home = std::env::var_os("HOME")?;
             Some(PathBuf::from(home).join("Library/Application Support/Riverrun"))
         })
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn store_path() -> PathBuf {
+    let base = store_dir();
     std::fs::create_dir_all(&base).ok();
     base.join("store.json")
 }
@@ -29,27 +33,36 @@ fn store_path() -> PathBuf {
 /// `--check`: validate the saved configuration and dry-run every folder,
 /// without touching the UI or the filesystem. Exit code 1 means something is wrong.
 fn check_rules() {
-    let (store, warning, _) = load_store();
-    let path = store_path();
+    let (store, warning, _, _) = load_store(true);
+    let path = store_dir().join("store.json");
     println!("store   {}", path.display());
+    let mut problems = 0usize;
     if let Some(w) = &warning {
         println!("WARNING {}", w);
+        problems += 1;
     }
-    let mut problems = 0usize;
     if store.folders.is_empty() {
         println!("folders none — nothing can run");
         problems += 1;
     }
     for f in store.folders_sorted() {
         let real = PathBuf::from(shellexpand(&f.path));
-        let exists = real.is_dir();
+        let access = std::fs::read_dir(&real);
+        let note = match &access {
+            Ok(_) => String::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "  <- MISSING".into(),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                "  <- PERMISSION DENIED".into()
+            }
+            Err(e) => format!("  <- UNREADABLE ({})", e),
+        };
         println!(
             "folder  {}  [{}]{}",
             f.path,
             if f.enabled { "on" } else { "off" },
-            if exists { "" } else { "  <- MISSING" }
+            note
         );
-        if !exists {
+        if access.is_err() {
             problems += 1;
             continue;
         }
@@ -135,30 +148,31 @@ fn check_rules() {
 
 /// Copy of the store as of the last launch that could read it.
 fn backup_path() -> PathBuf {
-    store_path().with_extension("bak.json")
+    store_dir().join("store.bak.json")
 }
 
-/// Returns the store, a warning for the user, and whether saving over the file is safe.
-fn load_store() -> (Store, Option<String>, bool) {
-    let p = store_path();
+/// Returns the store, a warning for the user, whether saving over the file is safe,
+/// and whether `store.json` was cleanly loaded from disk.
+fn load_store(read_only: bool) -> (Store, Option<String>, bool, bool) {
+    let p = store_dir().join("store.json");
     let backup = backup_path();
     let bytes = match std::fs::read(&p) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (Store::default(), None, true);
+            return (Store::default(), None, !read_only, false);
         }
         Err(e) => {
             let why = format!("Could not open store.json ({}). Changes won't be saved.", e);
-            return (Store::default(), Some(why), false);
+            return (Store::default(), Some(why), false, false);
         }
     };
     let error = match serde_json::from_slice::<Store>(&bytes) {
-        Ok(store) => return (store, None, true),
+        Ok(store) => return (store, None, !read_only, true),
         Err(e) => e,
     };
     // keep the unreadable file instead of overwriting the user's rules
     let bad = p.with_extension("unreadable.json");
-    let kept = std::fs::copy(&p, &bad).is_ok();
+    let kept = if read_only { false } else { std::fs::copy(&p, &bad).is_ok() };
     let restored = std::fs::read(&backup)
         .ok()
         .and_then(|b| serde_json::from_slice::<Store>(&b).ok());
@@ -167,24 +181,38 @@ fn load_store() -> (Store, Option<String>, bool) {
     } else {
         "Starting empty."
     };
-    let warning = format!("Could not read store.json ({}). {} Original: {}", error, what, bad.display());
-    (restored.unwrap_or_default(), Some(warning), kept)
+    let warning = if read_only {
+        format!("Could not read store.json ({}). {}", error, what)
+    } else {
+        format!("Could not read store.json ({}). {} Original: {}", error, what, bad.display())
+    };
+    (restored.unwrap_or_default(), Some(warning), kept, false)
 }
 
 /// Make this the only running copy: two would process every file twice. Returns None after
 /// asking the copy that is already running to show its window.
 fn claim_instance() -> Option<(std::fs::File, Option<std::os::unix::net::UnixListener>)> {
     use std::os::unix::net::{UnixListener, UnixStream};
-    let dir = store_path().with_file_name("");
+    let dir = store_dir();
+    let _ = std::fs::create_dir_all(&dir);
     // relative, because a socket path is limited to 104 bytes
-    let _ = std::env::set_current_dir(&dir);
-    let lock = std::fs::File::create("lock");
+    if let Err(e) = std::env::set_current_dir(&dir) {
+        eprintln!("cannot enter {}: {}", dir.display(), e);
+        return std::fs::File::open("/dev/null").ok().map(|f| (f, None));
+    }
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open("lock");
     let claimed = match lock {
-        Ok(f) if matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)) => None,
-        Ok(f) => {
-            let _ = std::fs::remove_file("show.sock");
-            Some((f, UnixListener::bind("show.sock").ok()))
-        }
+        Ok(f) => match f.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => None,
+            Ok(()) => {
+                let _ = std::fs::remove_file("show.sock");
+                Some((f, UnixListener::bind("show.sock").ok()))
+            }
+            Err(e) => {
+                eprintln!("could not lock {}/lock: {}", dir.display(), e);
+                Some((f, None))
+            }
+        },
         Err(e) => {
             eprintln!("no lock file in {}: {}", dir.display(), e);
             std::fs::File::open("/dev/null").ok().map(|f| (f, None))
@@ -197,18 +225,54 @@ fn claim_instance() -> Option<(std::fs::File, Option<std::os::unix::net::UnixLis
     claimed
 }
 
+fn print_help() {
+    println!(
+        concat!(
+            "Riverrun {} — automatic folder rules for macOS\n\n",
+            "USAGE:\n",
+            "  riverrun [OPTIONS]\n\n",
+            "OPTIONS:\n",
+            "  --background            Start in the menu bar without opening the window\n",
+            "  --check                 Validate folders and rules, dry-run, and exit\n",
+            "  --screenshot <PATH>     Render one frame to a PNG file and exit\n",
+            "  -V, --version           Print version\n",
+            "  -h, --help              Print this help\n\n",
+            "ENVIRONMENT:\n",
+            "  RIVERRUN_STORE_DIR      Use a custom directory for store.json and state.json\n",
+            "  RIVERRUN_SHOT_VIEW      Screenshot view: rules | editor | preview | history | settings | empty\n",
+            "  RIVERRUN_SHOT_THEME     Screenshot theme: light | dark"
+        ),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 fn main() {
     let mut screenshot: Option<String> = None;
     let mut background = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
-        if a == "--screenshot" {
-            screenshot = args.next();
-        } else if a == "--background" {
-            background = true;
-        } else if a == "--check" {
-            check_rules();
-            return;
+        match a.as_str() {
+            "--screenshot" => match args.next() {
+                Some(p) if !p.is_empty() => screenshot = Some(p),
+                _ => {
+                    eprintln!("--screenshot requires an output PNG path");
+                    std::process::exit(2);
+                }
+            },
+            "--background" => background = true,
+            "--check" => {
+                check_rules();
+                return;
+            }
+            "-h" | "--help" => {
+                print_help();
+                return;
+            }
+            "-V" | "--version" => {
+                println!("riverrun {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            _ => {}
         }
     }
 
@@ -221,7 +285,8 @@ fn main() {
         None
     };
 
-    let (mut store, store_warning, writable) = load_store();
+    let (mut store, store_warning, writable, loaded_clean) = load_store(screenshot.is_some());
+    let loaded_snapshot = loaded_clean.then(|| store.clone());
     if screenshot.is_some() && store.folders.is_empty() {
         // populated preview state so the window shows the real UI; not persisted
         store = demo_store();
@@ -239,6 +304,9 @@ fn main() {
     }
 
     let (core, rx) = Core::new(store, store_warning.unwrap_or_default(), writable);
+    if let Some(snap) = &loaded_snapshot {
+        core.mark_saved(snap);
+    }
     if screenshot.is_none() {
         // not for --screenshot: NSStatusBar setup can stall headless launches
         tray::install(&core);
@@ -328,27 +396,30 @@ pub fn on_reopen(_core: std::sync::Arc<Core>) {}
 /// Flip LSUIElement at runtime.
 #[cfg(target_os = "macos")]
 pub fn set_dock_icon_visible(visible: bool) {
-    use std::ffi::c_void;
+    use std::ffi::{c_char, c_void};
     #[link(name = "objc")]
     extern "C" {
-        fn objc_getClass(name: *const u8) -> *mut c_void;
-        fn sel_registerName(name: *const u8) -> *mut c_void;
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
     }
-    type MsgSend = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+    type MsgSend0 = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgSendPolicy = unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> bool;
     unsafe {
-        let nsapp_class = objc_getClass(b"NSApplication\0".as_ptr());
+        let nsapp_class = objc_getClass(c"NSApplication".as_ptr());
         if nsapp_class.is_null() {
             return;
         }
-        let shared = sel_registerName(b"sharedApplication\0".as_ptr());
-        let set_policy = sel_registerName(b"setActivationPolicy:\0".as_ptr());
-        let msg: MsgSend = std::mem::transmute(objc_msg_send_ptr());
-        let app = msg(nsapp_class, shared, 0);
+        let shared = sel_registerName(c"sharedApplication".as_ptr());
+        let set_policy = sel_registerName(c"setActivationPolicy:".as_ptr());
+        let ptr = objc_msg_send_ptr();
+        let msg0: MsgSend0 = std::mem::transmute(ptr);
+        let msg_policy: MsgSendPolicy = std::mem::transmute(ptr);
+        let app = msg0(nsapp_class, shared);
         if app.is_null() {
             return;
         }
-        let policy: usize = if visible { 0 } else { 1 };
-        msg(app, set_policy, policy);
+        let policy: isize = if visible { 0 } else { 1 };
+        let _ = msg_policy(app, set_policy, policy);
     }
 }
 

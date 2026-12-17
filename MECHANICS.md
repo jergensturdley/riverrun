@@ -185,10 +185,11 @@ and is corrected by the installed app if it points at another binary.
 
 ## Diagnostics
 
-- `riverrun --check` loads the store, validates folders and rules, dry-runs every rule and
+- `riverrun --help` / `riverrun --version` print CLI usage and version without opening a window.
+- `riverrun --check` loads the store read-only, validates folders and rules, dry-runs every rule and
   prints the match count plus folder scope. Exit code 1 when something is wrong. This is the
-  fastest answer to "why did nothing happen": missing folder or drive, zero matches, a rule
-  that cannot match, or a login item that starts the wrong binary.
+  fastest answer to "why did nothing happen": missing or unreadable folder or drive, corrupt store,
+  zero matches, a rule that cannot match, or a login item that starts the wrong binary.
 - `riverrun --screenshot <path>` renders one frame to PNG;
   `RIVERRUN_SHOT_VIEW=editor|settings|preview|history|empty` picks the view and
   `RIVERRUN_SHOT_THEME=light|dark` the colours. Screenshot runs never write the store.
@@ -200,9 +201,9 @@ and is corrected by the installed app if it points at another binary.
   river running out of it. It writes `assets/icon-1024.png`, the iconset and
   `assets/Riverrun.icns`, the raw RGBA for the mark inside the app, and the three menu bar
   glyphs (`assets/tray-*.a8`, 44x44 alpha, drawn by macOS as template images).
-- `tools/install.sh` puts the build and the icon into `/Applications/Riverrun.app`, keeps the
-  previous binary as `Riverrun.bak`, marks it as a menu bar app, signs the bundle (`RIVERRUN_SIGN_ID`, ad hoc by default)
-  and re-registers it with Launch Services.
+- `tools/install.sh` puts the build and the icon into `/Applications/Riverrun.app` (creating the
+  bundle on first install), keeps the previous binary as `Riverrun.bak`, marks it as a menu bar app,
+  signs the bundle (`RIVERRUN_SIGN_ID`, ad hoc by default) and re-registers it with Launch Services.
 
 ## Tests
 

@@ -24,6 +24,9 @@ pub fn parse_size(s: &str) -> Option<u64> {
         }
     }
     let v: f64 = num.parse().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
     let mult = match unit.trim_end_matches(['b', ' ']).trim() {
         "" | "byte" | "bytes" => 1.0,
         "k" | "kb" => 1024.0,
@@ -32,6 +35,9 @@ pub fn parse_size(s: &str) -> Option<u64> {
         _ => return None,
     };
     let scaled = v * mult;
+    if !scaled.is_finite() {
+        return None;
+    }
     if scaled < 0.0 {
         Some(0)
     } else {
@@ -49,10 +55,14 @@ fn parse_ymd(s: &str) -> Option<i64> {
     let y: i64 = parts[0].parse().ok()?;
     let m: i64 = parts[1].parse().ok()?;
     let d: i64 = parts[2].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    let utc = days_from_civil(y, m, d) * 86400;
+    let days = days_from_civil(y, m, d);
+    if civil_from_days(days) != (y, m, d) {
+        return None;
+    }
+    let utc = days.checked_mul(86400)?;
     Some(utc - utc_offset(utc))
 }
 
@@ -131,6 +141,9 @@ pub fn cutoff_epoch(value: &str, now: i64) -> Option<i64> {
     let mut it = v.split_whitespace();
     let n: i64 = it.next()?.parse().ok().filter(|n| *n >= 0)?;
     let unit = it.next().unwrap_or("").trim_end_matches('s');
+    if it.next().is_some() {
+        return None;
+    }
     let secs = match unit {
         "min" | "minute" => 60,
         "hour" => 3600,
@@ -482,7 +495,9 @@ fn run(cmd: &mut Command, secs: u64) -> Result<Output, String> {
     match rx.recv_timeout(Duration::from_secs(secs)) {
         Ok(out) => out.map_err(|e| e.to_string()),
         Err(_) => {
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            if pid > 0 {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
             Err(format!("timed out after {} s", secs))
         }
     }
@@ -541,10 +556,13 @@ fn file_text(path: &Path, ext: &str) -> Option<String> {
             let mut cmd = Command::new("/usr/bin/unzip");
             cmd.arg("-p").arg(path).args(["xl/sharedStrings.xml", "ppt/slides/*.xml"]);
             let xml = stdout_text(&mut cmd)?;
-            xml_unescape(&regex::Regex::new("<[^>]+>").ok()?.replace_all(&xml, " "))
+            static TAG_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+            let re = TAG_RE.get_or_init(|| regex::Regex::new("<[^>]+>").expect("valid regex"));
+            xml_unescape(&re.replace_all(&xml, " "))
         }
         _ => {
             use std::io::Read;
+            const MAX_TEXT: u64 = 100 * 1024 * 1024;
             let mut f = std::fs::File::open(path).ok()?;
             let mut bytes = vec![0u8; 8192];
             let n = f.read(&mut bytes).ok()?;
@@ -552,7 +570,9 @@ fn file_text(path: &Path, ext: &str) -> Option<String> {
             if bytes.contains(&0) {
                 return None; // binary
             }
-            f.read_to_end(&mut bytes).ok()?;
+            f.take(MAX_TEXT.saturating_sub(bytes.len() as u64))
+                .read_to_end(&mut bytes)
+                .ok()?;
             return Some(String::from_utf8_lossy(&bytes).into_owned());
         }
     };
@@ -560,9 +580,36 @@ fn file_text(path: &Path, ext: &str) -> Option<String> {
 }
 
 fn stdout_text(cmd: &mut Command) -> Option<String> {
-    let out = run_captured(cmd, 30).ok()?;
-    // unzip exits 11 when one of several patterns is absent, but still prints the rest
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    const MAX_EXTRACTED: u64 = 32 * 1024 * 1024;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let pid = child.id() as i32;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(MAX_EXTRACTED).read_to_end(&mut buf);
+        // stop the helper if it still had more to emit beyond the cap
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = tx.send(buf);
+    });
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(buf) => Some(String::from_utf8_lossy(&buf).into_owned()),
+        Err(_) => {
+            if pid > 0 {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            None
+        }
+    }
 }
 
 // ---------- condition evaluation ----------
@@ -646,7 +693,9 @@ fn eval_one(c: &Condition, val: &str, path: &Path, cx: &Ctx) -> bool {
             }
         }
         "size_bytes" => {
-            let actual = path.metadata().map(|m| m.len()).unwrap_or(0);
+            let Ok(actual) = path.metadata().map(|m| m.len()) else {
+                return false;
+            };
             let Some(v) = parse_size(val) else {
                 return false;
             };
@@ -816,19 +865,34 @@ fn plist_array(tags: &[String]) -> Vec<u8> {
 /// plutil round-trip (stdin -> stdout); the system tool is the plist parser we ship with.
 fn plist_convert(bytes: &[u8], to: &str) -> Option<Vec<u8>> {
     use std::io::Write;
+    use std::os::unix::process::CommandExt;
     let mut child = Command::new("/usr/bin/plutil")
         .args(["-convert", to, "-o", "-", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
-    child.stdin.as_mut()?.write_all(bytes).ok()?;
-    let out = child.wait_with_output().ok()?;
-    if out.status.success() {
-        Some(out.stdout)
-    } else {
-        None
+    let pid = child.id() as i32;
+    let mut stdin = child.stdin.take()?;
+    let payload = bytes.to_vec();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let wrote = stdin.write_all(&payload).is_ok();
+        drop(stdin);
+        let out = child.wait_with_output().ok();
+        let _ = tx.send(wrote.then_some(out).flatten());
+    });
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Some(out)) if out.status.success() => Some(out.stdout),
+        Ok(_) => None,
+        Err(_) => {
+            if pid > 0 {
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+            None
+        }
     }
 }
 
@@ -1354,6 +1418,9 @@ fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Resul
             }
             let moving = a.kind == "move_to_folder";
             let dir = expand_path(param("destination"), &cur, cx.now);
+            if !dir.is_absolute() {
+                return fail("Destination path must be absolute");
+            }
             let dest = dir.join(&file_name);
             let mode = conflict_mode(&a.params);
             if same_file(&cur, &dest) {
@@ -1435,8 +1502,11 @@ fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Resul
             if flag("clean_file_name") {
                 new_name = clean_file_name(&new_name);
             }
-            if new_name.contains('/') || matches!(new_name.as_str(), "" | "." | "..") {
+            if new_name.contains('/') || new_name.contains('\0') || matches!(new_name.as_str(), "" | "." | "..") {
                 return fail("rename pattern produced an invalid filename");
+            }
+            if new_name.len() > 255 {
+                return fail("rename pattern produced a filename longer than 255 bytes");
             }
             if file_name.to_string_lossy() == new_name {
                 st.summary.push(format!("Already named {}", new_name));
@@ -1472,6 +1542,11 @@ fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Resul
             let label = param("label");
             match a.kind.as_str() {
                 "set_color_label" => {
+                    if label.trim().is_empty()
+                        || (label != "clear" && color_index(label) == 0)
+                    {
+                        return fail(format!("Unknown color label \u{201c}{}\u{201d}", label));
+                    }
                     tags.retain(|t| {
                         !(t.contains('\n')
                             && LABEL_INDEX.iter().any(|(_, i)| t.ends_with(&format!("\n{}", i))))
@@ -1548,7 +1623,7 @@ fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Resul
             if !base.to_lowercase().ends_with(".zip") {
                 base.push_str(".zip");
             }
-            if base.contains('/') {
+            if base.contains('/') || base.contains('\0') {
                 return fail("Archive name cannot contain '/'");
             }
             if base.len() > 255 {
@@ -1557,7 +1632,11 @@ fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Resul
             let dir = if param("destination").trim().is_empty() {
                 cur.parent().unwrap_or(Path::new(".")).to_path_buf()
             } else {
-                expand_path(param("destination"), &cur, cx.now)
+                let d = expand_path(param("destination"), &cur, cx.now);
+                if !d.is_absolute() {
+                    return fail("Destination path must be absolute");
+                }
+                d
             };
             if dry_run {
                 let target = unique_dest(&dir.join(&base));
@@ -1600,7 +1679,7 @@ fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Resul
                 st.did(format!("Uncompress to {}", out_dir.display()));
                 return Ok(());
             }
-            let out_dir = unique_dest(&out_dir);
+            let out_dir = place_unique(&out_dir, |d| std::fs::create_dir(d)).map_err(later)?;
             let mut cmd = Command::new("/usr/bin/ditto");
             cmd.args(["-x", "-k"]).arg(&cur).arg(&out_dir);
             if let Err(e) = checked(&mut cmd, 3600) {
@@ -1624,18 +1703,21 @@ fn apply_action(a: &Action, st: &mut Progress, dry_run: bool, cx: &Ctx) -> Resul
                 st.did(format!("Would import into {}", app));
                 return Ok(());
             }
-            // escape backslashes then quotes for AppleScript
-            let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
-            let file = esc(&cur.to_string_lossy());
-            let target = esc(param("target_playlist"));
-            let script = match (app, target.is_empty()) {
-                ("Photos", true) => format!("import POSIX file \"{file}\""),
-                ("Photos", false) => format!("import POSIX file \"{file}\" into album \"{target}\""),
-                (_, true) => format!("add POSIX file \"{file}\""),
-                (_, false) => format!("add POSIX file \"{file}\" to playlist \"{target}\""),
+            let target = param("target_playlist");
+            let body = match (app, target.is_empty()) {
+                ("Photos", true) => "tell application \"Photos\" to import POSIX file (item 1 of argv)",
+                ("Photos", false) => "tell application \"Photos\" to import POSIX file (item 1 of argv) into album (item 2 of argv)",
+                ("Music", true) => "tell application \"Music\" to add POSIX file (item 1 of argv)",
+                ("Music", false) => "tell application \"Music\" to add POSIX file (item 1 of argv) to playlist (item 2 of argv)",
+                (_, true) => "tell application \"TV\" to add POSIX file (item 1 of argv)",
+                (_, false) => "tell application \"TV\" to add POSIX file (item 1 of argv) to playlist (item 2 of argv)",
             };
             let mut cmd = Command::new("/usr/bin/osascript");
-            cmd.arg("-e").arg(format!("tell application \"{app}\" to {script}"));
+            cmd.args(["-e", "on run argv", "-e", body, "-e", "end run", "--"])
+                .arg(&cur);
+            if !target.is_empty() {
+                cmd.arg(target);
+            }
             st.did = true;
             if let Err(e) = checked(&mut cmd, 120) {
                 return fail(if e.contains("-1743") || e.contains("Not authorized") {
@@ -1688,10 +1770,18 @@ fn checked(cmd: &mut Command, secs: u64) -> Result<(), String> {
 }
 
 fn run_script(script: &str, file: &Path) -> Result<(), String> {
-    // stderr goes to a file, not a pipe: something the script leaves running in the
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    // stderr goes to a private temp file, not a pipe: something the script leaves running in the
     // background would hold a pipe open and look like a hang
     let log = std::env::temp_dir().join(format!("riverrun-script-{}-{}", std::process::id(), new_id()));
-    let stderr = std::fs::File::create(&log).map(Stdio::from).unwrap_or(Stdio::null());
+    let stderr = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&log)
+        .map(Stdio::from)
+        .unwrap_or(Stdio::null());
     // started at login there is no shell profile, so add the usual tool folders
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
     let mut cmd = Command::new("/bin/bash");
@@ -1701,7 +1791,20 @@ fn run_script(script: &str, file: &Path) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(stderr);
     let out = run(&mut cmd, 60);
-    let said = std::fs::read(&log).unwrap_or_default();
+    // cap read to the tail so a runaway script can't blow memory
+    const TAIL: u64 = 64 * 1024;
+    let said = std::fs::File::open(&log)
+        .ok()
+        .and_then(|mut f| {
+            let len = f.metadata().ok()?.len();
+            if len > TAIL {
+                let _ = f.seek(SeekFrom::Start(len - TAIL));
+            }
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).ok()?;
+            Some(buf)
+        })
+        .unwrap_or_default();
     let _ = std::fs::remove_file(&log);
     let out = out.map_err(|e| format!("script {}", e))?;
     if out.status.success() {
@@ -1712,24 +1815,27 @@ fn run_script(script: &str, file: &Path) -> Result<(), String> {
     Err(format!("script failed ({}): {}", out.status, last))
 }
 
-/// If `dir` holds exactly one subdirectory, move its contents up one level.
+/// If `dir` holds exactly one real subdirectory (never a symlink), move its contents up one level.
 fn flatten_single_dir(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let entries: Vec<_> = entries.flatten().collect();
-    if entries.len() != 1 || !entries[0].path().is_dir() {
+    if entries.len() != 1 || !entries[0].file_type().is_ok_and(|t| t.is_dir()) {
         return;
     }
     let inner = entries[0].path();
-    if let Ok(children) = std::fs::read_dir(&inner) {
+    // rename aside first so a nested directory with the same name (`foo/foo`) can move up cleanly
+    let staged = dir.join(format!(".riverrun-flatten-{}", new_id()));
+    let src = if rename_excl(&inner, &staged).is_ok() { staged } else { inner };
+    if let Ok(children) = std::fs::read_dir(&src) {
         for c in children.flatten() {
             let from = c.path();
             let to = dir.join(c.file_name());
-            let _ = std::fs::rename(&from, &to);
+            let _ = rename_excl(&from, &to);
         }
     }
-    let _ = std::fs::remove_dir(&inner);
+    let _ = std::fs::remove_dir(&src);
 }
 
 /// Run rules over a set of candidate files. `manual` allows rules with auto_run = false.
@@ -1844,20 +1950,24 @@ pub fn validate_rule(rule: &Rule) -> Vec<String> {
             issues.push(format!("Unknown condition \u{201c}{}\u{201d}", c.kind));
         }
         // a value that can't be parsed never matches, so say it here instead
-        for v in value_variants(&c.value) {
-            let ok = match (c.kind.as_str(), c.operator.as_str()) {
-                ("size_bytes", _) => parse_size(&v).is_some(),
-                (_, "before" | "after") => parse_ymd(&v).is_some(),
-                (_, "older_than" | "within_last") => cutoff_epoch(&v, now_epoch()).is_some(),
-                _ => true,
-            };
-            if !ok {
-                issues.push(format!(
-                    "{}: can't read \u{201c}{}\u{201d} ({})",
-                    kind_label(&c.kind),
-                    v,
-                    value_hint(&c.kind, &c.operator)
-                ));
+        if c.operator != "matches_regex" {
+            for v in value_variants(&c.value) {
+                let ok = match (c.kind.as_str(), c.operator.as_str()) {
+                    ("size_bytes", _) => parse_size(&v).is_some(),
+                    ("kind", _) => FILE_KINDS.contains(&v.as_str()),
+                    ("color_label", _) => color_index(&v) != 0 || matches!(v.to_ascii_lowercase().as_str(), "grey" | "gray"),
+                    (_, "before" | "after") => parse_ymd(&v).is_some(),
+                    (_, "older_than" | "within_last") => cutoff_epoch(&v, now_epoch()).is_some(),
+                    _ => true,
+                };
+                if !ok {
+                    issues.push(format!(
+                        "{}: can't read \u{201c}{}\u{201d} ({})",
+                        kind_label(&c.kind),
+                        v,
+                        value_hint(&c.kind, &c.operator)
+                    ));
+                }
             }
         }
         if c.operator == "matches_regex" {
@@ -1888,18 +1998,39 @@ pub fn validate_rule(rule: &Rule) -> Vec<String> {
                         d
                     ));
                 }
+                if a.kind != "compress" {
+                    if let Some(c) = p.get("conflict").filter(|s| !s.is_empty()) {
+                        if !matches!(c.as_str(), "rename" | "skip" | "replace") {
+                            issues.push(format!("Unknown conflict mode \u{201c}{}\u{201d}", c));
+                        }
+                    }
+                } else if let Some(name) = p.get("archive_name").filter(|s| !s.trim().is_empty()) {
+                    if name.contains('/') || name.contains('\0') {
+                        issues.push("Archive name cannot contain '/'".into());
+                    } else if name.len() > 251 {
+                        issues.push("Archive name is too long (maximum 255 bytes including .zip)".into());
+                    }
+                }
             }
             "rename" => {
                 let pat = p.get("pattern").cloned().unwrap_or_default();
                 let t = pat.trim();
                 if t.is_empty() {
                     issues.push("Rename pattern cannot be empty".into());
-                } else if pat.contains('/') {
+                } else if pat.contains('/') || pat.contains('\0') {
                     issues.push("Pattern contains '/' which is not allowed in filenames".into());
                 } else if t.ends_with('.') || t.ends_with(' ') {
                     issues.push("Rename pattern cannot end with a dot or a space".into());
                 } else if t == "." || t == ".." {
                     issues.push("Rename pattern cannot be '.' or '..'".into());
+                } else if pat.len() > 255 {
+                    issues.push("Rename pattern is too long (maximum 255 bytes)".into());
+                }
+            }
+            "set_color_label" => {
+                let label = p.get("label").map(|s| s.as_str()).unwrap_or("");
+                if label != "clear" && color_index(label) == 0 {
+                    issues.push(format!("Unknown color label \u{201c}{}\u{201d}", label));
                 }
             }
             "add_tag" | "remove_tag" => {
@@ -2127,6 +2258,14 @@ fn walk_inner(dir: &Path, depth: u32, max_depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
 // ---------- self check ----------
 
 #[cfg(test)]
@@ -2330,7 +2469,7 @@ mod tests {
         assert!(eval_condition(&cond("contents", "contains", "acme"), &f, &cx));
         assert!(!eval_condition(&cond("contents", "contains", "zenith"), &f, &cx));
         assert!(eval_condition(&cond("size_bytes", "less_than", "1 kb"), &f, &cx));
-        assert!(eval_condition(&cond("size_bytes", "greater_than", "1 kb"), &f, &cx) == false);
+        assert!(!eval_condition(&cond("size_bytes", "greater_than", "1 kb"), &f, &cx));
         assert!(eval_condition(&cond("date_modified", "within_last", "1 day"), &f, &cx));
         assert!(!eval_condition(&cond("date_modified", "older_than", "1 day"), &f, &cx));
     }
@@ -2974,7 +3113,7 @@ mod tests {
         let gone = Path::new("/Volumes/Riverrun No Such Drive/in");
         let first = one_rule("to drive", cond("extension", "is", "txt"), vec![dest_act("move_to_folder", gone, "rename")]);
         let second = one_rule("fallback", cond("extension", "is", "txt"), vec![dest_act("move_to_folder", &dir.join("out"), "rename")]);
-        let out = run_rules(&[first, second], &dir, &[f.clone()], false, true);
+        let out = run_rules(&[first, second], &dir, std::slice::from_ref(&f), false, true);
         assert_eq!(out.len(), 1, "a lower-priority rule must not grab the waiting file");
         assert!(out[0].retry && out[0].done.is_empty());
         assert!(matches!(&out[0].outcome, Outcome::Failed(m) if m.contains("isn't connected")));
@@ -3050,7 +3189,7 @@ mod tests {
         let writer = std::fs::File::create(&f).unwrap();
         let m = std::fs::metadata(&f).unwrap();
         let id = (m.dev(), m.ino());
-        assert!(open_for_writing(&[f.clone()]).contains(&id));
+        assert!(open_for_writing(std::slice::from_ref(&f)).contains(&id));
         drop(writer);
         let _reader = std::fs::File::open(&f).unwrap();
         assert!(!open_for_writing(&[f]).contains(&id), "a reader doesn't count");
@@ -3174,12 +3313,62 @@ mod tests {
         let s2 = expand_tokens("{name}-{timestamp}.zip", p, now);
         assert_eq!(s2, format!("report-{stamp}.zip"), "tokens use local time");
     }
-}
 
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
+    #[test]
+    fn hardening_parsers_validation_and_flatten() {
+        // invalid calendar dates and trailing tokens are rejected
+        assert!(parse_ymd("2024-02-29").is_some());
+        assert!(parse_ymd("2023-02-29").is_none());
+        assert!(parse_ymd("2024-02-30").is_none());
+        assert!(parse_ymd("999999999999999-01-01").is_none());
+        assert!(cutoff_epoch("30 days extra", 1_000_000).is_none());
+        assert!(parse_size(&"9".repeat(320)).is_none());
+
+        // missing file does not match size_bytes less_than as 0
+        let cx = Ctx { now: now_epoch() };
+        assert!(!eval_condition(&cond("size_bytes", "less_than", "10 kb"), Path::new("/nonexistent-riverrun-file"), &cx));
+
+        // validator catches long rename patterns, bad kinds/colors/conflict modes
+        let mut r = Rule::new("f", 0);
+        r.name = "check".into();
+        r.mandatory = vec![cond("kind", "is", "notakind"), cond("color_label", "is", "magenta")];
+        r.actions = vec![
+            act("rename", &[("pattern", &"a".repeat(260))]),
+            act("set_color_label", &[("label", "magenta")]),
+            act("move_to_folder", &[("destination", "/tmp"), ("conflict", "explode")]),
+            act("compress", &[("archive_name", "bad/name.zip")]),
+        ];
+        let issues = validate_rule(&r);
+        assert!(issues.iter().any(|i| i.contains("notakind")));
+        assert!(issues.iter().any(|i| i.contains("magenta")));
+        assert!(issues.iter().any(|i| i.contains("255")));
+        assert!(issues.iter().any(|i| i.contains("conflict")));
+        assert!(issues.iter().any(|i| i.contains("Archive name")));
+
+        // relative destination rejected at execution time too
+        let dir = scratch("rel-dest");
+        let f = dir.join("a.txt");
+        mk(&f, "hi");
+        let res = run_one(one_rule("rel", cond("extension", "is", "txt"), vec![act("move_to_folder", &[("destination", "relative/dir")])]), &dir, &f);
+        assert!(matches!(res.outcome, Outcome::Failed(m) if m.contains("absolute")));
+        assert!(f.exists());
+
+        // flatten_single_dir handles nested same-name dirs (foo/foo) and refuses symlinks
+        let flat = scratch("flatten");
+        let same = flat.join("same");
+        std::fs::create_dir_all(same.join("foo/foo")).unwrap();
+        mk(&same.join("foo/foo/item.txt"), "ok");
+        flatten_single_dir(&same);
+        assert!(same.join("foo/item.txt").exists());
+
+        let sym_outside = flat.join("outside");
+        std::fs::create_dir_all(&sym_outside).unwrap();
+        mk(&sym_outside.join("secret.txt"), "stay");
+        let sym_wrap = flat.join("sym_wrap");
+        std::fs::create_dir_all(&sym_wrap).unwrap();
+        std::os::unix::fs::symlink(&sym_outside, sym_wrap.join("link")).unwrap();
+        flatten_single_dir(&sym_wrap);
+        assert!(sym_outside.join("secret.txt").exists(), "symlinked dir must never be flattened");
+        assert!(!sym_wrap.join("secret.txt").exists());
     }
 }
