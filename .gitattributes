@@ -1,0 +1,5 @@
+* text=auto
+*.sh text eol=lf
+# raw pixels, embedded in the binary
+*.a8 binary
+*.rgba binary

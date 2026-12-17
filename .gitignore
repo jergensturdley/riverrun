@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# Made by tools/make_icon.py on the way to assets/Riverrun.icns
+/assets/*.iconset/
+
+# Local screenshots and editor settings
+/shots/
+/.vscode/
+
+__pycache__/
+.DS_Store
