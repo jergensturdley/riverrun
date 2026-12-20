@@ -10,3 +10,9 @@
 
 __pycache__/
 .DS_Store
+.idea/
+*.swp
+*.log
+
+# Release packaging output
+/dist/

@@ -1,5 +1,5 @@
 // Condition evaluation, action execution, dry run and undo.
-// Semantics are documented in MECHANICS.md.
+// Semantics are documented in docs/mechanics.md.
 
 use crate::model::*;
 use std::collections::{HashSet, VecDeque};

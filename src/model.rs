@@ -1,4 +1,4 @@
-// Data model, stored as JSON (see MECHANICS.md).
+// Data model, stored as JSON (see docs/mechanics.md).
 
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
